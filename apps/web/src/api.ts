@@ -39,7 +39,8 @@ export interface AssetWithPreview extends AssetRecord {
 export interface HealthInfo {
   ok: boolean;
   workerOnline: boolean;
-  runtimeRoot: string;
+  version?: string;
+  ffmpegAvailable?: boolean;
 }
 
 export interface BreezeStatus {
@@ -500,6 +501,7 @@ export interface EnvDoctorReport {
   appVersion: string;
   platform: string;
   runtimeRoot: string;
+  dataDir?: string;
   items: EnvCheckItem[];
 }
 

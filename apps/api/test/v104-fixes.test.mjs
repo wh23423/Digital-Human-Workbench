@@ -156,8 +156,8 @@ test('N-004 / N-201: health version and MCP snippets include the auth token', as
   assert.equal(health.status, 200);
   assert.equal(health.data.version, '1.0.4');
   assert.equal(typeof health.data.ffmpegAvailable, 'boolean');
-  assert.ok(health.data.runtimeRoot);
-  assert.ok(health.data.dataDir);
+  assert.equal(health.data.runtimeRoot, undefined);
+  assert.equal(health.data.dataDir, undefined);
 
   const info = await apiJson('/api/mcp/info');
   assert.equal(info.status, 200);
@@ -241,13 +241,18 @@ test('N-205 / F-20: drafts skip pending assets and can import another project po
     status: 'ready',
     durationMs: 4000,
   });
+  const portraitKey = 'projects/other/assets/portrait.png';
+  const portraitPath = path.join(config.storageDir, portraitKey);
+  fs.mkdirSync(path.dirname(portraitPath), { recursive: true });
+  fs.writeFileSync(portraitPath, Buffer.from('cross-project-portrait'));
   insertAsset({
     id: 'ast_foreign_portrait',
     projectId: otherId,
     kind: 'portrait',
     name: '跨项目形象',
     mimeType: 'image/png',
-    storageKey: 'projects/other/assets/portrait.png',
+    storageKey: portraitKey,
+    sha256: 'b'.repeat(64),
     status: 'ready',
     durationMs: null,
   });
@@ -265,10 +270,18 @@ test('N-205 / F-20: drafts skip pending assets and can import another project po
   assert.equal(draft.data.timeline.narration.assetId, 'ast_ready_narr');
   assert.notEqual(draft.data.timeline.clips[0].assetId, 'ast_foreign_portrait');
   const copied = db
-    .prepare(`SELECT id, project_id, status FROM assets WHERE storage_key = ? AND project_id = ?`)
-    .get('projects/other/assets/portrait.png', 'proj_default');
+    .prepare(
+      `SELECT id, storage_key, status FROM assets
+       WHERE project_id = ? AND kind = 'portrait' AND id != ?`,
+    )
+    .get('proj_default', 'ast_foreign_portrait');
   assert.ok(copied);
   assert.equal(copied.status, 'ready');
+  assert.notEqual(copied.storage_key, portraitKey);
+  assert.equal(
+    fs.readFileSync(path.join(config.storageDir, copied.storage_key)).toString(),
+    'cross-project-portrait',
+  );
 });
 
 test('F-10: stale draft save returns Chinese conflict and overwrite saves', async () => {
@@ -551,6 +564,126 @@ test('F-23: MCP get_status rejects an unknown project and still allows an empty 
   });
   assert.equal(missingProject.data.result.isError, true);
   assert.match(missingProject.data.result.content[0].text, /projectId/);
+});
+
+test('V-001: public /health does not echo runtime paths', async () => {
+  const resp = await fetch(`${apiBaseUrl}/health`);
+  const text = await resp.text();
+  assert.equal(resp.status, 200);
+  const body = JSON.parse(text);
+  assert.equal(body.ok, true);
+  assert.equal(body.runtimeRoot, undefined);
+  assert.equal(body.dataDir, undefined);
+  assert.equal(text.includes(config.runtimeRoot), false);
+  assert.equal(text.includes(config.dataDir), false);
+  for (const value of Object.values(body)) {
+    if (typeof value === 'string') {
+      assert.doesNotMatch(value, /^(?:\/|[A-Za-z]:\\)/);
+    }
+  }
+});
+
+test('V-002: reusing an avatar copies the file, and deleting the source keeps the target readable', async () => {
+  const source = await apiJson('/api/projects', {
+    method: 'POST',
+    body: JSON.stringify({ name: '形象来源' }),
+  });
+  const target = await apiJson('/api/projects', {
+    method: 'POST',
+    body: JSON.stringify({ name: '形象目标' }),
+  });
+  assert.equal(source.status, 201);
+  assert.equal(target.status, 201);
+  const sourceId = source.data.project.id;
+  const targetId = target.data.project.id;
+  const bytes = Buffer.from('portrait-file-v002');
+  const sourceKey = `projects/${sourceId}/assets/source-portrait.png`;
+  const sourcePath = path.join(config.storageDir, sourceKey);
+  fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+  fs.writeFileSync(sourcePath, bytes);
+  insertAsset({
+    id: 'ast_v002_source',
+    projectId: sourceId,
+    kind: 'portrait',
+    name: '来源形象.png',
+    mimeType: 'image/png',
+    storageKey: sourceKey,
+    sha256: 'c'.repeat(64),
+    status: 'ready',
+    durationMs: null,
+  });
+
+  const profile = await apiJson('/api/avatar-profiles', {
+    method: 'POST',
+    body: JSON.stringify({
+      projectId: sourceId,
+      name: '来源档案',
+      primaryImageAssetId: 'ast_v002_source',
+      autoConfigure: false,
+      setAsDefault: false,
+    }),
+  });
+  assert.equal(profile.status, 201, JSON.stringify(profile.data));
+  const profileId = profile.data.profile.id;
+
+  const reused = await apiJson(`/api/avatar-profiles/${profileId}/use-in-project`, {
+    method: 'POST',
+    body: JSON.stringify({ projectId: targetId }),
+  });
+  assert.equal(reused.status, 200, JSON.stringify(reused.data));
+  const targetAssetId = reused.data.portraitAssetId;
+  assert.notEqual(targetAssetId, 'ast_v002_source');
+  const targetRow = db
+    .prepare('SELECT storage_key, status FROM assets WHERE id = ?')
+    .get(targetAssetId);
+  assert.equal(targetRow.status, 'ready');
+  assert.notEqual(targetRow.storage_key, sourceKey);
+  const targetPath = path.join(config.storageDir, targetRow.storage_key);
+  assert.equal(fs.readFileSync(targetPath).equals(bytes), true);
+
+  const unlinked = await apiJson(`/api/avatar-profiles/${profileId}`, { method: 'DELETE' });
+  assert.equal(unlinked.status, 200, JSON.stringify(unlinked.data));
+  const removed = await apiJson(`/api/video-projects/${sourceId}/assets/ast_v002_source`, {
+    method: 'DELETE',
+  });
+  assert.equal(removed.status, 200, JSON.stringify(removed.data));
+  assert.equal(fs.existsSync(sourcePath), false);
+  assert.equal(fs.readFileSync(targetPath).equals(bytes), true);
+
+  const sharedKey = `projects/${sourceId}/assets/legacy-shared.png`;
+  const sharedPath = path.join(config.storageDir, sharedKey);
+  fs.mkdirSync(path.dirname(sharedPath), { recursive: true });
+  fs.writeFileSync(sharedPath, Buffer.from('legacy-shared'));
+  insertAsset({
+    id: 'ast_v002_legacy_a',
+    projectId: sourceId,
+    kind: 'image',
+    name: '旧共享.png',
+    mimeType: 'image/png',
+    storageKey: sharedKey,
+    sha256: 'd'.repeat(64),
+    status: 'ready',
+  });
+  insertAsset({
+    id: 'ast_v002_legacy_b',
+    projectId: targetId,
+    kind: 'image',
+    name: '旧共享.png',
+    mimeType: 'image/png',
+    storageKey: sharedKey,
+    sha256: 'd'.repeat(64),
+    status: 'ready',
+  });
+  const dropLegacy = await apiJson(`/api/video-projects/${sourceId}/assets/ast_v002_legacy_a`, {
+    method: 'DELETE',
+  });
+  assert.equal(dropLegacy.status, 200, JSON.stringify(dropLegacy.data));
+  assert.equal(fs.readFileSync(sharedPath).toString(), 'legacy-shared');
+  const dropLast = await apiJson(`/api/video-projects/${targetId}/assets/ast_v002_legacy_b`, {
+    method: 'DELETE',
+  });
+  assert.equal(dropLast.status, 200);
+  assert.equal(fs.existsSync(sharedPath), false);
 });
 
 test('source contracts for portable worker, progress, onboarding, scripts and ffmpeg pin', () => {

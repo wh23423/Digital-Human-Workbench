@@ -39,6 +39,7 @@ export interface EnvDoctorReport {
   appVersion: string;
   platform: string;
   runtimeRoot: string;
+  dataDir: string;
   items: EnvCheckItem[];
 }
 
@@ -333,6 +334,7 @@ export async function runEnvDoctorCheck(): Promise<EnvDoctorReport> {
     appVersion: getAppVersion(),
     platform: `${process.platform}-${process.arch}`,
     runtimeRoot: config.runtimeRoot,
+    dataDir: config.dataDir,
     items,
   };
 }

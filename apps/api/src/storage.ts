@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { config } from './config.js';
+import { db } from './db.js';
 
 interface SignedTokenPayload {
   op: 'upload' | 'download';
@@ -82,6 +83,29 @@ export function verifyStorageToken(
   } catch {
     return null;
   }
+}
+
+export function removeStorageObjectIfUnreferenced(
+  storageKey: string,
+  ignoreAssetId?: string,
+): boolean {
+  const row = ignoreAssetId
+    ? (db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM assets WHERE storage_key = ? AND id != ?`,
+        )
+        .get(storageKey, ignoreAssetId) as { n: number } | undefined)
+    : (db
+        .prepare(`SELECT COUNT(*) AS n FROM assets WHERE storage_key = ?`)
+        .get(storageKey) as { n: number } | undefined);
+  if (Number(row?.n || 0) > 0) return false;
+  try {
+    const absPath = resolveStoragePath(storageKey);
+    if (fs.existsSync(absPath)) fs.rmSync(absPath, { force: true });
+  } catch {
+    return false;
+  }
+  return true;
 }
 
 export function resolveStoragePath(storageKey: string): string {

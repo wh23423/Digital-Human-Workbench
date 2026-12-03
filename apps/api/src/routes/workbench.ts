@@ -58,7 +58,12 @@ import {
   unloadBreezeVram,
 } from '../providers/breeze-manager.js';
 import { buildCaptionsFromText, generateNarrationAudio } from '../providers/tts.js';
-import { createDownloadUrl, createUploadUrl, resolveStoragePath } from '../storage.js';
+import {
+  createDownloadUrl,
+  createUploadUrl,
+  removeStorageObjectIfUnreferenced,
+  resolveStoragePath,
+} from '../storage.js';
 
 export function mapAssetRow(row: Record<string, unknown>): AssetRecord {
   return {
@@ -908,15 +913,7 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
   const asset = mapAssetRow(row);
   db.prepare('DELETE FROM avatar_clip_cache WHERE asset_id = ?').run(assetId);
   db.prepare('DELETE FROM assets WHERE id = ? AND project_id = ?').run(assetId, projectId);
-
-  try {
-    const absPath = resolveStoragePath(asset.storageKey);
-    if (fs.existsSync(absPath)) {
-      fs.rmSync(absPath, { force: true });
-    }
-  } catch {
-    // non-fatal disk cleanup
-  }
+  removeStorageObjectIfUnreferenced(asset.storageKey);
 
   res.json({ deleted: true, assetId });
 });
@@ -976,11 +973,7 @@ workbenchRouter.post('/video-projects/:projectId/assets/:assetId/complete', asyn
       return;
     }
     db.prepare("UPDATE assets SET status = 'failed' WHERE id = ?").run(assetId);
-    try {
-      if (fs.existsSync(absPath)) fs.rmSync(absPath, { force: true });
-    } catch {
-      // ignore cleanup error
-    }
+    removeStorageObjectIfUnreferenced(asset.storageKey, assetId);
     res.status(400).json({
       code: 'MEDIA_PROBE_FAILED',
       error: '媒体文件解析失败，请确认文件完整且格式受支持',

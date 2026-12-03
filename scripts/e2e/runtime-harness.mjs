@@ -226,19 +226,28 @@ export class TestRuntimeHarness {
     }
 
     assert.ok(health && health.ok === true, `@dh/api /health failed:\n${this.logs.join('')}`);
+    assert.equal(health.runtimeRoot, undefined);
+    assert.equal(health.dataDir, undefined);
+    const secretsPath = path.join(this.tmpRoot, 'data', '.secrets.json');
+    const secrets = JSON.parse(fs.readFileSync(secretsPath, 'utf8'));
+    const doctorResp = await fetch(`${this.apiBase}/api/system/env-check`, {
+      headers: { 'X-Workbench-Token': secrets.apiAuthToken },
+    });
+    assert.equal(doctorResp.status, 200);
+    const doctor = await doctorResp.json();
     assert.equal(
-      path.resolve(health.runtimeRoot),
+      path.resolve(doctor.runtimeRoot),
       path.resolve(this.tmpRoot),
-      `runtimeRoot mismatch: ${health.runtimeRoot}`,
+      `runtimeRoot mismatch: ${doctor.runtimeRoot}`,
     );
     assert.equal(
-      path.resolve(health.dataDir),
+      path.resolve(doctor.dataDir),
       path.resolve(path.join(this.tmpRoot, 'data')),
-      `dataDir mismatch: ${health.dataDir}`,
+      `dataDir mismatch: ${doctor.dataDir}`,
     );
     assert.ok(
-      !String(health.dataDir).toLowerCase().includes('digitalhumanruntime'),
-      `Isolation violated! dataDir=${health.dataDir}`,
+      !String(doctor.dataDir).toLowerCase().includes('digitalhumanruntime'),
+      `Isolation violated! dataDir=${doctor.dataDir}`,
     );
     return health;
   }

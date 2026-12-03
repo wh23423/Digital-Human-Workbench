@@ -171,16 +171,39 @@ export function ensureAssetInProject(projectId: string, assetId: string): string
   }
   if (String(src.project_id) === projectId) return assetId;
 
+  const sourceKey = String(src.storage_key);
   const existing = db
     .prepare(
       `SELECT id FROM assets
        WHERE project_id = ? AND storage_key = ? AND status = 'ready'
        LIMIT 1`,
     )
-    .get(projectId, String(src.storage_key)) as { id: string } | undefined;
+    .get(projectId, sourceKey) as { id: string } | undefined;
   if (existing) return existing.id;
 
+  const sha = String(src.sha256 || '');
+  if (sha) {
+    const sameBytes = db
+      .prepare(
+        `SELECT id FROM assets
+         WHERE project_id = ? AND sha256 = ? AND kind = ? AND status = 'ready'
+         LIMIT 1`,
+      )
+      .get(projectId, sha, String(src.kind)) as { id: string } | undefined;
+    if (sameBytes) return sameBytes.id;
+  }
+
+  const srcPath = resolveStoragePath(sourceKey);
+  if (!fs.existsSync(srcPath)) {
+    throw new Error('源素材文件已不存在，无法复用到其他项目');
+  }
   const newId = `ast_${crypto.randomUUID().slice(0, 12)}`;
+  const ext = path.extname(sourceKey);
+  const newKey = `projects/${projectId}/assets/${newId}${ext}`;
+  const destPath = resolveStoragePath(newKey);
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  fs.copyFileSync(srcPath, destPath);
+
   const now = new Date().toISOString();
   db.prepare(
     `INSERT INTO assets (
@@ -193,7 +216,7 @@ export function ensureAssetInProject(projectId: string, assetId: string): string
     String(src.kind),
     String(src.name),
     String(src.mime_type),
-    String(src.storage_key),
+    newKey,
     String(src.sha256 || ''),
     Number(src.size_bytes || 0),
     src.width == null ? null : Number(src.width),

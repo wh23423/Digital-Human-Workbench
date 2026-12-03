@@ -151,8 +151,6 @@ export function createApp(): express.Express {
       version: '1.0.4',
       workerOnline: isWorkerOnline(),
       ffmpegAvailable: isMediaToolchainAvailable(),
-      runtimeRoot: config.runtimeRoot,
-      dataDir: config.dataDir,
     });
   });
 
