@@ -9,6 +9,7 @@ import type {
   HeyGenPreflightResponse,
   HeyGenResolution,
   HeyGenStatusResponse,
+  JobRecord,
   Timeline,
 } from '@dh/shared';
 import {
@@ -34,6 +35,8 @@ import {
   getEnvDoctorCheck,
   getHeyGenPreflight,
   getHeyGenStatus,
+  getJobDownload,
+  getJobStatus,
   getLatestDraft,
   getNarrationProgress,
   listAssets,
@@ -43,6 +46,7 @@ import {
   openLocalFolder,
   startBreezeServer,
   stopBreezeServer,
+  submitRender,
   subscribeSystemMetricsStream,
   unloadBreezeVram,
   updateDraft,
@@ -553,6 +557,10 @@ export const App: React.FC = () => {
   const [selectedPreviewClipId, setSelectedPreviewClipId] = useState<string | null>(null);
   const [outputsOpen, setOutputsOpen] = useState(false);
   const [outputsInitialTab, setOutputsInitialTab] = useState<'renders' | 'avatars'>('avatars');
+  const [renderJob, setRenderJob] = useState<JobRecord | null>(null);
+  const [renderDownloadUrl, setRenderDownloadUrl] = useState<string | null>(null);
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const renderPollRef = useRef<number | null>(null);
 
   const isIntermediateAsset = useCallback((a: AssetWithPreview) => {
     if (GENERATED_ASSET_KINDS.has(a.kind)) return true;
@@ -741,10 +749,39 @@ export const App: React.FC = () => {
     listProjects()
       .then((res) => {
         setProjects(res.projects);
-        if (res.projects[0]) setProjectId(res.projects[0].id);
+        const savedId =
+          typeof window !== 'undefined'
+            ? window.localStorage.getItem('dhw:lastProjectId')
+            : null;
+        const matched = savedId ? res.projects.find((p) => p.id === savedId) : null;
+        if (matched) {
+          setProjectId(matched.id);
+        } else if (res.projects[0]) {
+          setProjectId(res.projects[0].id);
+        }
       })
-      .catch((e) => setError(e.message));
+      .catch((e) => setError(formatApiError(e)));
   }, []);
+
+  useEffect(() => {
+    if (typeof window !== 'undefined' && projectId) {
+      try {
+        window.localStorage.setItem('dhw:lastProjectId', projectId);
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  }, [projectId]);
+
+  useEffect(() => {
+    if (!timelineDirty) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = '';
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [timelineDirty]);
 
   useEffect(() => {
     const seq = ++projectLoadSeqRef.current;
@@ -759,6 +796,13 @@ export const App: React.FC = () => {
     setSelectedPreviewClipId(null);
     setAvatarLog('');
     setAvatarGenProgress(null);
+    setRenderJob(null);
+    setRenderDownloadUrl(null);
+    setRenderError(null);
+    if (renderPollRef.current !== null) {
+      window.clearInterval(renderPollRef.current);
+      renderPollRef.current = null;
+    }
     setPreviewAssetId(null);
     setPreselectedAvatarImage(null);
     setSynthState(INITIAL_SYNTH_STATE);
@@ -776,6 +820,8 @@ export const App: React.FC = () => {
           setDraft(res.draft);
           setTimeline(res.timeline);
           setTimelineDirty(false);
+          const restoredHasBroll = res.timeline.clips.some((c) => c.kind !== 'avatar');
+          setLayoutMode(restoredHasBroll ? 'with-broll' : 'full-avatar');
           if (res.timeline.narration?.assetId) {
             setSelectedVoiceAssetId(res.timeline.narration.assetId);
           }
@@ -1132,13 +1178,19 @@ export const App: React.FC = () => {
             : await stopBreezeServer();
       setBreezeStatus(st);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err));
     } finally {
       setBusy(null);
     }
   };
 
   const handleCreateProject = async () => {
+    if (
+      timelineDirty &&
+      !window.confirm('当前项目有未保存的字幕/时间轴改动，新建并切换项目将丢弃这些改动，确认继续吗？')
+    ) {
+      return;
+    }
     const input = window.prompt('请输入新项目名称', `数字人项目 ${projects.length + 1}`);
     if (!input || !input.trim()) return;
     setError(null);
@@ -1179,7 +1231,7 @@ export const App: React.FC = () => {
       await createDemoAssets(projectId);
       await refreshAssets();
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err));
     } finally {
       setBusy(null);
     }
@@ -1198,7 +1250,7 @@ export const App: React.FC = () => {
         setSelectedAudioId(uploaded.id);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err));
     } finally {
       setBusy(null);
       e.target.value = '';
@@ -1216,7 +1268,7 @@ export const App: React.FC = () => {
       setRefAudioAssetId(uploaded.id);
       setSelectedAudioId(uploaded.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err));
     } finally {
       setBusy(null);
       e.target.value = '';
@@ -1527,7 +1579,7 @@ export const App: React.FC = () => {
       setTimelineDirty(false);
       setAvatarLog('');
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err));
     } finally {
       setBusy(null);
     }
@@ -1541,6 +1593,15 @@ export const App: React.FC = () => {
     }
     if (!activePortraitAsset) {
       setError('请先在「数字人形象档案室」上传并同步形象照，或在步骤 1 上传人像图。');
+      return;
+    }
+
+    if (
+      avatarChannel === 'heygen-direct' &&
+      heygenPreflight &&
+      heygenPreflight.blockers.length > 0
+    ) {
+      setError(`HeyGen 预检未通过：${heygenPreflight.blockers[0]}`);
       return;
     }
 
@@ -1707,6 +1768,65 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleSubmitFinalRender = async () => {
+    if (!draft || !timeline) return;
+    setError(null);
+    setRenderError(null);
+    setRenderDownloadUrl(null);
+    setBusy('正在提交最终成片渲染任务...');
+    try {
+      let targetRev = draft.revision;
+      if (timelineDirty) {
+        const saved = await updateDraft(projectId, draft.revision, timeline);
+        setDraft(saved.draft);
+        setTimeline(saved.timeline);
+        setTimelineDirty(false);
+        targetRev = saved.draft.revision;
+      }
+
+      const submitted = await submitRender(projectId, targetRev, true);
+      setRenderJob(submitted.job);
+      setBusy(null);
+
+      if (renderPollRef.current !== null) {
+        window.clearInterval(renderPollRef.current);
+        renderPollRef.current = null;
+      }
+      const targetJobId = submitted.jobId;
+      renderPollRef.current = window.setInterval(() => {
+        void getJobStatus(targetJobId)
+          .then(async (st) => {
+            setRenderJob(st.job);
+            if (st.job.status === 'succeeded') {
+              if (renderPollRef.current !== null) {
+                window.clearInterval(renderPollRef.current);
+                renderPollRef.current = null;
+              }
+              try {
+                const dl = await getJobDownload(targetJobId);
+                setRenderDownloadUrl(dl.downloadUrl);
+              } catch {
+                // fallback to refreshed outputs list
+              }
+              void refreshOutputs(projectId).catch(() => {});
+            } else if (st.job.status === 'failed') {
+              if (renderPollRef.current !== null) {
+                window.clearInterval(renderPollRef.current);
+                renderPollRef.current = null;
+              }
+              setRenderError(st.job.errorMessage || '渲染任务失败，请检查 Render Worker 是否已启动');
+            }
+          })
+          .catch(() => {});
+      }, 1500);
+    } catch (err) {
+      const msg = formatApiError(err);
+      setRenderError(msg);
+      setError(msg);
+      setBusy(null);
+    }
+  };
+
   const handleSaveDraftEdits = async () => {
     if (!draft || !timeline) return;
     setError(null);
@@ -1717,7 +1837,7 @@ export const App: React.FC = () => {
       setTimeline(res.timeline);
       setTimelineDirty(false);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatApiError(err));
     } finally {
       setBusy(null);
     }
@@ -2207,6 +2327,7 @@ export const App: React.FC = () => {
               <select
                 className="glass-select select-sm"
                 aria-label="选择当前项目"
+                style={{ maxWidth: 220, overflow: 'hidden', textOverflow: 'ellipsis' }}
                 value={projectId}
                 onChange={(e) => {
                   const nextId = e.target.value;
@@ -2219,11 +2340,15 @@ export const App: React.FC = () => {
                   setProjectId(nextId);
                 }}
               >
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
+                {projects.map((p) => {
+                  const isDup = projects.filter((x) => x.name === p.name).length > 1;
+                  const shortName = p.name.length > 36 ? `${p.name.slice(0, 36)}…` : p.name;
+                  return (
+                    <option key={p.id} value={p.id} title={p.name}>
+                      {isDup ? `${shortName} (${p.id.slice(-6)})` : shortName}
+                    </option>
+                  );
+                })}
               </select>
 
               <button
@@ -3855,7 +3980,20 @@ export const App: React.FC = () => {
                     type="button"
                     className="btn-glow"
                     data-testid="step3-generate-avatar-btn"
-                    disabled={Boolean(busy) || !activeVoiceAsset || !activePortraitAsset}
+                    disabled={
+                      Boolean(busy) ||
+                      !activeVoiceAsset ||
+                      !activePortraitAsset ||
+                      (avatarChannel === 'heygen-direct' &&
+                        Boolean(heygenPreflight && heygenPreflight.blockers.length > 0))
+                    }
+                    title={
+                      avatarChannel === 'heygen-direct' &&
+                      heygenPreflight &&
+                      heygenPreflight.blockers.length > 0
+                        ? heygenPreflight.blockers[0]
+                        : undefined
+                    }
                     onClick={handleGenerateAvatarClips}
                   >
                     {avatarLog && avatarGenProgress?.status === 'completed' ? (
@@ -4143,6 +4281,7 @@ export const App: React.FC = () => {
             <VideoPreviewStudio
               projectId={projectId}
               clips={generatedVideoClips}
+              renderedOutputs={outputs?.renders ?? []}
               selectedClipId={activePreviewClip?.id ?? null}
               onSelectClip={setSelectedPreviewClipId}
               avatarGenProgress={avatarGenProgress}
@@ -4150,8 +4289,14 @@ export const App: React.FC = () => {
               canGenerate={Boolean(activeVoiceAsset && activePortraitAsset)}
               busy={busy}
               onGenerate={() => void handleGenerateAvatarClips()}
+              draft={draft}
+              timelineDirty={timelineDirty}
+              renderJob={renderJob}
+              renderDownloadUrl={renderDownloadUrl}
+              renderError={renderError}
+              onSubmitRender={() => void handleSubmitFinalRender()}
               onRefresh={() => refreshOutputs(projectId)}
-              onOpenOutputsCenter={() => openOutputsCenter('avatars')}
+              onOpenOutputsCenter={() => openOutputsCenter('renders')}
             />
             </div>
           </div>

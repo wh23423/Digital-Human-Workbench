@@ -111,17 +111,27 @@ export async function probeMedia(filePath: string): Promise<MediaProbeResult> {
   const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
   const audioStream = parsed.streams?.find((s) => s.codec_type === 'audio');
 
+  const ext = path.extname(filePath).toLowerCase();
+  const staticImageExts = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+  const staticImageCodecs = new Set(['png', 'mjpeg', 'webp', 'bmp']);
+  const isStaticImage =
+    !audioStream &&
+    (staticImageExts.has(ext) ||
+      (videoStream?.codec_name ? staticImageCodecs.has(videoStream.codec_name.toLowerCase()) : false));
+
   const durationSecStr =
     parsed.format?.duration || videoStream?.duration || audioStream?.duration;
-  const durationMs = durationSecStr
-    ? Math.round(Number(durationSecStr) * 1000)
-    : null;
+  const durationMs = isStaticImage
+    ? null
+    : durationSecStr
+      ? Math.round(Number(durationSecStr) * 1000)
+      : null;
 
   return {
     width: videoStream?.width ?? null,
     height: videoStream?.height ?? null,
-    durationMs: Number.isFinite(durationMs) ? durationMs : null,
-    fps: parseFrameRate(videoStream?.r_frame_rate),
+    durationMs: durationMs !== null && Number.isFinite(durationMs) ? durationMs : null,
+    fps: isStaticImage ? null : parseFrameRate(videoStream?.r_frame_rate),
     videoCodec: videoStream?.codec_name ?? null,
     audioCodec: audioStream?.codec_name ?? null,
     sizeBytes: stat.size,

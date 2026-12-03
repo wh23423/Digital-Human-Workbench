@@ -3,8 +3,10 @@ import { z } from 'zod';
 import {
   HeyGenApiError,
   clearHeyGenConfig,
+  getEffectiveHeyGenConfig,
   getHeyGenPreflight,
   getHeyGenStatus,
+  listHeyGenAvatars,
   saveHeyGenConfig,
   verifyHeyGenCredentials,
 } from '../providers/heygen.js';
@@ -68,6 +70,27 @@ heygenRouter.put('/config', async (req, res) => {
   }
 
   try {
+    const shouldVerify = parsed.data.verify !== false;
+    const existing = getEffectiveHeyGenConfig();
+
+    // K-05: If a valid key is already saved and caller supplies a new key with verify=true,
+    // verify the candidate first so a bad key does not overwrite the working key.
+    if (shouldVerify && existing.apiKey && parsed.data.apiKey) {
+      const candidateStatus = await verifyHeyGenCredentials({
+        apiKey: parsed.data.apiKey,
+        baseUrl: parsed.data.baseUrl ?? existing.baseUrl,
+      });
+      if (!candidateStatus.loggedIn) {
+        res.json({
+          saved: false,
+          verified: false,
+          preservedExistingKey: true,
+          status: candidateStatus,
+        });
+        return;
+      }
+    }
+
     const savedConfig = saveHeyGenConfig({
       apiKey: parsed.data.apiKey,
       baseUrl: parsed.data.baseUrl,
@@ -75,7 +98,6 @@ heygenRouter.put('/config', async (req, res) => {
       defaultResolution: parsed.data.defaultResolution,
     });
 
-    const shouldVerify = parsed.data.verify !== false;
     if (shouldVerify) {
       const status = await getHeyGenStatus();
       res.json({
@@ -134,6 +156,15 @@ heygenRouter.delete('/config', async (_req, res) => {
       cleared: true,
       status,
     });
+  } catch (err) {
+    sendHeyGenRouteError(res, err);
+  }
+});
+
+heygenRouter.get('/avatars', async (_req, res) => {
+  try {
+    const data = await listHeyGenAvatars();
+    res.json(data);
   } catch (err) {
     sendHeyGenRouteError(res, err);
   }

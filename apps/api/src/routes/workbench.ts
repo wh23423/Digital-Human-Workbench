@@ -36,7 +36,11 @@ import {
   AvatarProviderError,
   getOrCreateAvatarClip,
 } from '../providers/avatar.js';
-import { HeyGenApiError } from '../providers/heygen.js';
+import {
+  getEffectiveHeyGenConfig,
+  HEYGEN_USAGE_SPEC,
+  HeyGenApiError,
+} from '../providers/heygen.js';
 import { BreezeCloudApiError } from '../providers/breeze-cloud.js';
 import {
   type BreezeDeployMirror,
@@ -738,10 +742,9 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
   const profileRows = db
     .prepare(
       `SELECT id, name, primary_image_asset_id, voice_asset_id, look_asset_ids_json
-       FROM avatar_profiles
-       WHERE project_id = ?`,
+       FROM avatar_profiles`,
     )
-    .all(projectId) as Array<{
+    .all() as Array<{
     id: string;
     name: string;
     primary_image_asset_id: string;
@@ -768,34 +771,38 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
   const savedVoiceRows = db
     .prepare(
       `SELECT id, name FROM saved_voices
-       WHERE project_id = ? AND (ref_asset_id = ? OR audition_asset_id = ?)`,
+       WHERE ref_asset_id = ? OR audition_asset_id = ?`,
     )
-    .all(projectId, assetId, assetId) as Array<{ id: string; name: string }>;
+    .all(assetId, assetId) as Array<{ id: string; name: string }>;
   for (const v of savedVoiceRows) {
     references.push({ type: 'saved_voice', id: v.id, name: v.name });
   }
 
-  const latestDraft = db
+  const allDrafts = db
     .prepare(
       `SELECT id, revision, narration_asset_id, timeline_json
        FROM drafts
        WHERE project_id = ?
-       ORDER BY revision DESC
-       LIMIT 1`,
+       ORDER BY revision DESC`,
     )
-    .get(projectId) as
-    | { id: string; revision: number; narration_asset_id: string | null; timeline_json: string }
-    | undefined;
-  if (
-    latestDraft &&
-    (latestDraft.narration_asset_id === assetId ||
-      latestDraft.timeline_json.includes(`"${assetId}"`))
-  ) {
-    references.push({
-      type: 'draft',
-      id: latestDraft.id,
-      name: `草稿 v${latestDraft.revision}`,
-    });
+    .all(projectId) as Array<{
+    id: string;
+    revision: number;
+    narration_asset_id: string | null;
+    timeline_json: string;
+  }>;
+  for (const draftRow of allDrafts) {
+    if (
+      draftRow.narration_asset_id === assetId ||
+      draftRow.timeline_json.includes(`"${assetId}"`)
+    ) {
+      references.push({
+        type: 'draft',
+        id: draftRow.id,
+        name: `草稿 v${draftRow.revision}`,
+      });
+      break;
+    }
   }
 
   const activeJobs = db
@@ -886,9 +893,16 @@ workbenchRouter.post('/video-projects/:projectId/assets/:assetId/complete', asyn
       },
     });
   } catch (err) {
+    console.error('[workbench/assets/complete] Media probe failed:', err);
     db.prepare("UPDATE assets SET status = 'failed' WHERE id = ?").run(assetId);
+    try {
+      if (fs.existsSync(absPath)) fs.rmSync(absPath, { force: true });
+    } catch {
+      // ignore cleanup error
+    }
     res.status(400).json({
-      error: `Media probe failed: ${err instanceof Error ? err.message : String(err)}`,
+      code: 'MEDIA_PROBE_FAILED',
+      error: '媒体文件解析失败，请确认文件完整且格式受支持',
     });
   }
 });
@@ -997,6 +1011,13 @@ workbenchRouter.post('/video-projects/:projectId/narrations', async (req, res) =
         return;
       }
       const audioAsset = mapAssetRow(row);
+      if (audioAsset.status !== 'ready' || !audioAsset.mimeType.startsWith('audio/')) {
+        res.status(400).json({
+          code: 'INVALID_AUDIO_ASSET',
+          error: '所选素材不是已就绪的有效音频文件，请重新选择或上传音频',
+        });
+        return;
+      }
       narrationAssetId = audioAsset.id;
       const durationMs = audioAsset.durationMs ?? 10000;
       updateNarrationProgress(
@@ -1005,11 +1026,7 @@ workbenchRouter.post('/video-projects/:projectId/narrations', async (req, res) =
         85,
         `ALIGN_TIMECODE :: Mapping transcript across ${(durationMs / 1000).toFixed(2)}s audio`,
       );
-      captions = buildCaptionsFromText(
-        text || '真人录音主旁白，已按实际音频时长对齐。',
-        durationMs,
-        30,
-      );
+      captions = text ? buildCaptionsFromText(text, durationMs, 30) : [];
       updateNarrationProgress(requestId, 'completed', 100, 'RECORDING_ALIGNED :: Captions ready', 'completed');
     } else {
       let refAudioPath: string | undefined;
@@ -1209,14 +1226,7 @@ workbenchRouter.post('/video-projects/:projectId/drafts', async (req, res) => {
         (a) => a.status === 'ready' && a.kind === 'music',
       );
 
-  const effectiveCaptions =
-    captions && captions.length > 0
-      ? captions
-      : buildCaptionsFromText(
-          '欢迎使用本地数字人工作台。',
-          narrationAsset.durationMs ?? 10000,
-          30,
-        );
+  const effectiveCaptions = captions && captions.length > 0 ? captions : [];
 
   const { timeline, engine } = await generateDraftTimeline({
     narrationAsset,
@@ -1370,7 +1380,7 @@ workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
   });
 });
 
-workbenchRouter.post('/workbench/open-folder', (req, res) => {
+workbenchRouter.post('/workbench/open-folder', async (req, res) => {
   const target = String(req.body?.target || 'renders');
   const projectId = String(req.body?.projectId || 'proj_default').trim();
   if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
@@ -1395,30 +1405,29 @@ workbenchRouter.post('/workbench/open-folder', (req, res) => {
 
   fs.mkdirSync(folderPath, { recursive: true });
   try {
-    if (process.platform === 'win32') {
-      const child = spawn('explorer.exe', [path.resolve(folderPath)], {
-        detached: true,
-        stdio: 'ignore',
+    const cmd =
+      process.platform === 'win32'
+        ? 'explorer.exe'
+        : process.platform === 'darwin'
+          ? 'open'
+          : 'xdg-open';
+    const child = spawn(cmd, [path.resolve(folderPath)], {
+      detached: true,
+      stdio: 'ignore',
+    });
+    await new Promise<void>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('spawn', () => {
+        child.unref();
+        resolve();
       });
-      child.unref();
-    } else if (process.platform === 'darwin') {
-      const child = spawn('open', [path.resolve(folderPath)], {
-        detached: true,
-        stdio: 'ignore',
-      });
-      child.unref();
-    } else {
-      const child = spawn('xdg-open', [path.resolve(folderPath)], {
-        detached: true,
-        stdio: 'ignore',
-      });
-      child.unref();
-    }
+    });
     res.json({ opened: true, path: folderPath });
   } catch (err) {
+    console.error('[workbench/open-folder] Spawn failed:', err);
     res.status(500).json({
-      error: err instanceof Error ? err.message : String(err),
-      path: folderPath,
+      code: 'OPEN_FOLDER_FAILED',
+      error: '无法在当前系统环境中打开本地文件夹',
     });
   }
 });
@@ -1556,6 +1565,55 @@ workbenchRouter.post(
       0,
     );
     const progressReqId = parsedBody.data.requestId;
+
+    // F-18: Enforce local HeyGen preflight blockers (duration range + API key) without extra upstream calls on cache hits
+    if (parsedBody.data.channel === 'heygen-direct') {
+      const localBlockers: string[] = [];
+      const eff = getEffectiveHeyGenConfig();
+      if (!eff.apiKey) {
+        localBlockers.push('尚未配置 HeyGen API Key，无法使用直连通道生成视频。');
+      }
+      const { min: minSec, max: maxSec } = HEYGEN_USAGE_SPEC.clipDurationRangeSec;
+      avatarClipEntries.forEach(({ clip }, idx) => {
+        const durSec = Math.max(0, (clip.endFrame - clip.startFrame) / fps);
+        if (!Number.isFinite(durSec) || durSec < minSec || durSec > maxSec) {
+          localBlockers.push(
+            `第 ${idx + 1} 段口播时长为 ${durSec.toFixed(1)} 秒，单段口播音频时长须在 ${minSec}–${maxSec} 秒之间。`,
+          );
+        }
+      });
+      // K-02: Server-side max estimated USD guardrail (default $25/job, configurable via env)
+      const maxJobUsd = Number(process.env.HEYGEN_MAX_ESTIMATED_USD_PER_JOB || 25);
+      if (Number.isFinite(maxJobUsd) && maxJobUsd > 0) {
+        const modelKey = parsedBody.data.model ?? eff.defaultModel;
+        const resKey = parsedBody.data.resolution ?? eff.defaultResolution;
+        const modelSpec =
+          HEYGEN_USAGE_SPEC.models.find((m) => m.model === modelKey) ||
+          HEYGEN_USAGE_SPEC.models[0];
+        const usdPerSec =
+          resKey === '2k' ? modelSpec.usdPerSec2k : modelSpec.usdPerSec1080p;
+        const estUsd = Math.round(billedSeconds * usdPerSec * 10000) / 10000;
+        if (estUsd > maxJobUsd) {
+          localBlockers.push(
+            `本次任务预估上限费用为 $${estUsd.toFixed(2)}，超过服务端单次安全上限（$${maxJobUsd.toFixed(2)}）。如需放宽请在环境变量中设置 HEYGEN_MAX_ESTIMATED_USD_PER_JOB。`,
+          );
+        }
+      }
+      if (localBlockers.length > 0) {
+        updateAvatarClipsProgress(progressReqId, {
+          stage: 'failed',
+          progress: 100,
+          detail: localBlockers[0],
+          status: 'failed',
+        });
+        res.status(422).json({
+          code: 'HEYGEN_PREFLIGHT_BLOCKED',
+          error: localBlockers[0],
+          details: localBlockers,
+        });
+        return;
+      }
+    }
 
     updateAvatarClipsProgress(progressReqId, {
       stage: 'preparing',
@@ -1712,16 +1770,26 @@ workbenchRouter.post(
         generatedClips,
       });
     } catch (err) {
-      const errMsg = err instanceof Error ? err.message : String(err);
+      let friendlyMsg = err instanceof Error ? err.message : String(err);
+      if (err instanceof HeyGenApiError) {
+        if (err.code === 'insufficient_credit' || err.statusCode === 402) {
+          friendlyMsg = `HeyGen 账户余额或积分不足，请前往 HeyGen 控制台充值后再重试。（${err.message}）`;
+        } else if (err.code === 'unauthorized' || err.statusCode === 401) {
+          friendlyMsg = `HeyGen API Key 无效或已过期，请在右上角 HeyGen 配置抽屉中更新密钥。（${err.message}）`;
+        } else if (err.statusCode === 429) {
+          friendlyMsg = `HeyGen 请求触发限流（429），请稍后再试。（${err.message}）`;
+        }
+      }
       updateAvatarClipsProgress(progressReqId, {
         stage: 'failed',
         progress: 100,
-        detail: `生成中断：${errMsg}`,
+        detail: `生成中断：${friendlyMsg}`,
         status: 'failed',
       });
       if (err instanceof HeyGenApiError) {
         res.status(err.statusCode).json({
-          error: err.message,
+          error: friendlyMsg,
+          rawError: err.message,
           errorCode: err.code,
           ...(err.requestId ? { requestId: err.requestId } : {}),
           channel: parsedBody.data.channel || 'heygen-direct',
@@ -1831,7 +1899,7 @@ workbenchRouter.get('/video-jobs/:jobId/download', (req, res) => {
   }
 
   res.json({
-    downloadUrl: createDownloadUrl(result.outputKey, 900),
+    downloadUrl: createDownloadUrl(result.outputKey, 3600),
     outputKey: result.outputKey,
     metadata: result,
   });

@@ -20,7 +20,10 @@ function findExecutableInDir(dir: string, targetNames: string[]): string | null 
 
 export async function ensureBrowserOnEDrive(browsersDir: string): Promise<string> {
   fs.mkdirSync(browsersDir, { recursive: true });
-  const targetNames = ['chrome-headless-shell.exe', 'chrome.exe'];
+  const targetNames =
+    process.platform === 'win32'
+      ? ['chrome-headless-shell.exe', 'chrome.exe']
+      : ['chrome-headless-shell', 'chrome', 'chromium', 'google-chrome'];
 
   const existing = findExecutableInDir(browsersDir, targetNames);
   if (existing) {
@@ -28,12 +31,15 @@ export async function ensureBrowserOnEDrive(browsersDir: string): Promise<string
   }
 
   console.log(`[@dh/render-worker] Downloading Chrome Headless Shell for Remotion...`);
+  let lastReportedPct = -1;
   const result = await ensureBrowser({
     onBrowserDownload: () => ({
       version: null,
       onProgress: ({ percent }) => {
-        if (Math.round(percent * 100) % 25 === 0) {
-          process.stdout.write(`  browser download: ${Math.round(percent * 100)}%\r`);
+        const pct = Math.round(percent * 100);
+        if (pct % 25 === 0 && pct !== lastReportedPct) {
+          lastReportedPct = pct;
+          process.stdout.write(`  browser download: ${pct}%\n`);
         }
       },
     }),
@@ -50,7 +56,7 @@ export async function ensureBrowserOnEDrive(browsersDir: string): Promise<string
     return normalizedResult;
   }
 
-  // Copy browser folder into E:\DigitalHumanRuntime\browsers so runtime stays on E:
+  // Persist downloaded browser inside configured browsersDir so restarts reuse it
   const sourceDir = path.dirname(normalizedResult);
   const folderName = path.basename(sourceDir);
   const destDir = path.join(normalizedTargetDir, folderName);

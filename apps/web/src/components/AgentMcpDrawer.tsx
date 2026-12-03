@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useDrawerFocusTrap } from '../hooks/useDrawerFocusTrap.js';
 import {
   type AgentBenchmarkResponse,
   type McpInfoResponse,
@@ -123,6 +124,7 @@ export const AgentMcpDrawer: React.FC<AgentMcpDrawerProps> = ({
     };
   }, [open, onClose, refreshMcpInfo]);
 
+  const drawerRef = useDrawerFocusTrap(open);
   if (!open) return null;
 
   const activeCalls = mcpInfo?.stats.activeCalls ?? [];
@@ -184,6 +186,8 @@ export const AgentMcpDrawer: React.FC<AgentMcpDrawerProps> = ({
 
   return (
     <div
+      ref={drawerRef}
+      tabIndex={-1}
       className="agent-drawer-backdrop"
       onClick={onClose}
       role="dialog"

@@ -118,12 +118,23 @@ function mapAvatarProfileRow(row: AvatarProfileRow): AvatarProfileRecord {
   };
 }
 
-export function listAvatarProfiles(projectId = 'proj_default'): AvatarProfileRecord[] {
-  const rows = db
-    .prepare(
-      'SELECT * FROM avatar_profiles WHERE project_id = ? ORDER BY is_default DESC, updated_at DESC',
-    )
-    .all(projectId) as unknown as AvatarProfileRow[];
+export function listAvatarProfiles(
+  projectId = 'proj_default',
+  options?: { scope?: 'all' | 'project' },
+): AvatarProfileRecord[] {
+  const rows =
+    options?.scope === 'project'
+      ? (db
+          .prepare(
+            'SELECT * FROM avatar_profiles WHERE project_id = ? ORDER BY is_default DESC, updated_at DESC',
+          )
+          .all(projectId) as unknown as AvatarProfileRow[])
+      : (db
+          .prepare(
+            `SELECT * FROM avatar_profiles
+             ORDER BY CASE WHEN project_id = ? THEN 0 ELSE 1 END, is_default DESC, updated_at DESC`,
+          )
+          .all(projectId) as unknown as AvatarProfileRow[]);
   return rows.map(mapAvatarProfileRow);
 }
 
@@ -139,7 +150,10 @@ export function getDefaultAvatarProfile(
 ): AvatarProfileRecord | null {
   const row = db
     .prepare(
-      'SELECT * FROM avatar_profiles WHERE project_id = ? AND is_default = 1 ORDER BY updated_at DESC LIMIT 1',
+      `SELECT * FROM avatar_profiles
+       WHERE is_default = 1
+       ORDER BY CASE WHEN project_id = ? THEN 0 ELSE 1 END, updated_at DESC
+       LIMIT 1`,
     )
     .get(projectId) as AvatarProfileRow | undefined;
   return row ? mapAvatarProfileRow(row) : null;

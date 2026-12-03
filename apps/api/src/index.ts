@@ -54,12 +54,47 @@ function requireLocalAuth(
   next();
 }
 
+function isAllowedHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return true;
+  const trimmed = hostHeader.trim().toLowerCase();
+  if (!trimmed) return true;
+  // Handle IPv6 bracketed host e.g. [::1]:3001
+  let hostname = trimmed;
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx === -1) return false;
+    hostname = trimmed.slice(0, closeIdx + 1);
+  } else {
+    hostname = trimmed.split(':')[0] || '';
+  }
+  const allowedHosts = new Set([
+    'localhost',
+    '127.0.0.1',
+    '[::1]',
+    '::1',
+    config.apiHost.toLowerCase(),
+  ]);
+  return allowedHosts.has(hostname);
+}
+
 export function createApp(): express.Express {
   const app = express();
   const allowedOrigins = buildAllowedCorsOrigins(
     config.apiPort,
     config.corsAllowedOrigins,
   );
+
+  // B-01: Block DNS rebinding attacks via untrusted Host headers
+  app.use((req, res, next) => {
+    if (!isAllowedHostHeader(req.header('host'))) {
+      res.status(403).json({
+        code: 'HOST_FORBIDDEN',
+        error: 'Invalid Host header',
+      });
+      return;
+    }
+    next();
+  });
 
   app.use((req, res, next) => {
     const origin = req.header('origin');
@@ -102,7 +137,13 @@ export function createApp(): express.Express {
   app.use('/api/kaikou', requireLocalAuth, kaikouRouter);
   app.use('/api', requireLocalAuth, agentMcpApiRouter);
   app.use('/api', requireLocalAuth, workbenchRouter);
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ code: 'NOT_FOUND', error: 'Not found' });
+  });
   app.use('/internal', internalRouter);
+  app.use('/internal', (_req, res) => {
+    res.status(404).json({ code: 'NOT_FOUND', error: 'Not found' });
+  });
 
   const webDistDir = path.join(config.repoRoot, 'apps/web/dist');
   const serveIndexWithToken = (_req: express.Request, res: express.Response) => {

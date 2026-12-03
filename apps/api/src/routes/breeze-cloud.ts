@@ -10,6 +10,7 @@ import {
   deleteBreezeCloudVoice,
   getBreezeCloudPreflight,
   getBreezeCloudStatus,
+  hasEffectiveBreezeCloudKey,
   listBreezeCloudModels,
   listBreezeCloudVoices,
   saveBreezeCloudConfig,
@@ -107,6 +108,27 @@ breezeCloudRouter.put('/config', async (req, res) => {
   }
 
   try {
+    const shouldVerify = parsed.data.verify !== false;
+    const hadExistingKey = hasEffectiveBreezeCloudKey();
+
+    // K-05: If an existing key is already saved and caller supplies a new key with verify=true,
+    // verify first so an invalid key does not overwrite the working key.
+    if (shouldVerify && hadExistingKey && parsed.data.apiKey) {
+      const candidateStatus = await verifyBreezeCloudCredentials({
+        apiKey: parsed.data.apiKey,
+        baseUrl: parsed.data.baseUrl,
+      });
+      if (!candidateStatus.loggedIn) {
+        res.json({
+          saved: false,
+          verified: false,
+          preservedExistingKey: true,
+          status: candidateStatus,
+        });
+        return;
+      }
+    }
+
     const savedConfig = saveBreezeCloudConfig({
       apiKey: parsed.data.apiKey,
       baseUrl: parsed.data.baseUrl,
@@ -114,7 +136,6 @@ breezeCloudRouter.put('/config', async (req, res) => {
       defaultVoiceId: parsed.data.defaultVoiceId,
     });
 
-    const shouldVerify = parsed.data.verify !== false;
     if (shouldVerify) {
       const status = await getBreezeCloudStatus();
       res.json({

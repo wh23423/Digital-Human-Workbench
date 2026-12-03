@@ -265,9 +265,51 @@ export class ApiError extends Error {
   }
 }
 
+function summarizeApiDetails(details: unknown): string | null {
+  if (!details) return null;
+  if (typeof details === 'string' && details.trim()) return details.trim();
+  if (Array.isArray(details)) {
+    const items = details
+      .map((item) => (typeof item === 'string' ? item.trim() : ''))
+      .filter(Boolean);
+    return items.length > 0 ? items.slice(0, 3).join('；') : null;
+  }
+  if (typeof details === 'object') {
+    const rec = details as Record<string, unknown>;
+    if (Array.isArray(rec.formErrors) && rec.formErrors.length > 0) {
+      return rec.formErrors.map(String).slice(0, 2).join('；');
+    }
+  }
+  return null;
+}
+
+function localizeApiMessage(message: string, status?: number, errorCode?: string): string {
+  if (status === 409 && /Draft conflict/i.test(message)) {
+    return '草稿版本已更新（其他窗口或任务已保存新版本），请刷新页面获取最新版本后再保存。';
+  }
+  if (errorCode === 'insufficient_credit' || /insufficient_credit|requires \d+ credits/i.test(message)) {
+    return `云端账户积分不足，请先充值或切换本机通道后再重试。（${message}）`;
+  }
+  if (/fetch failed|ECONNRESET|ETIMEDOUT|network_error/i.test(message)) {
+    return `网络连接上游服务失败，请检查网络或代理设置后重试。（${message}）`;
+  }
+  if (/Invalid timeline/i.test(message)) {
+    return '时间轴校验未通过，请检查字幕内容与片段时长设置。';
+  }
+  if (/Timeline validation failed after avatar generation/i.test(message)) {
+    return '生成的数字人片段与当前时间轴时长不匹配，请查看详细原因后重新生成。';
+  }
+  return message;
+}
+
 export function formatApiError(err: unknown): string {
   if (err instanceof ApiError) {
-    const parts = [err.message];
+    const baseMsg = localizeApiMessage(err.message, err.status, err.errorCode);
+    const detailText = summarizeApiDetails(err.details);
+    const parts = [baseMsg];
+    if (detailText && !baseMsg.includes(detailText)) {
+      parts.push(`详情：${detailText}`);
+    }
     if (err.errorCode) parts.push(`[${err.errorCode}]`);
     if (err.requestId) parts.push(`(requestId: ${err.requestId})`);
     return parts.join(' ');
@@ -641,8 +683,14 @@ export async function updateDraft(
   });
 }
 
-export async function submitRender(projectId: string, draftRevision: number) {
-  const idempotencyKey = `web-${projectId}-rev-${draftRevision}-${Date.now()}`;
+export async function submitRender(
+  projectId: string,
+  draftRevision: number,
+  forceNew = false,
+) {
+  const idempotencyKey = forceNew
+    ? `web-${projectId}-rev-${draftRevision}-${Date.now()}`
+    : `web-${projectId}-rev-${draftRevision}`;
   return jsonFetch<{ jobId: string; job: JobRecord }>(
     `/api/video-projects/${projectId}/renders`,
     {

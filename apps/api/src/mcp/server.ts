@@ -557,6 +557,12 @@ export async function callMcpTool(
       }
 
       case 'workbench_list_assets': {
+        if (rawArgs.projectId) {
+          const exists = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId);
+          if (!exists) {
+            throw new Error(`Project not found: ${projectId}`);
+          }
+        }
         const kind = rawArgs.kind ? String(rawArgs.kind) : null;
         const limit = Math.max(1, Math.min(100, Number(rawArgs.limit || 20)));
         const rows = (
@@ -1670,9 +1676,12 @@ mcpRouter.get('/', (req, res) => {
     activeMcpSseClients += 1;
     const incomingSession = req.header('mcp-session-id');
     if (incomingSession) {
-      if (activeMcpSessions.has(incomingSession)) {
-        activeMcpSessions.set(incomingSession, Date.now());
+      if (!activeMcpSessions.has(incomingSession)) {
+        activeMcpSseClients = Math.max(0, activeMcpSseClients - 1);
+        res.status(404).json({ error: 'Unknown or expired MCP session' });
+        return;
       }
+      activeMcpSessions.set(incomingSession, Date.now());
       res.setHeader('Mcp-Session-Id', incomingSession);
     }
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1719,15 +1728,32 @@ mcpRouter.get('/', (req, res) => {
 
 mcpRouter.delete('/', (req, res) => {
   const incomingSession = req.header('mcp-session-id');
-  if (incomingSession) {
-    activeMcpSessions.delete(incomingSession);
+  if (!incomingSession || !activeMcpSessions.has(incomingSession)) {
+    res.status(404).json({ error: 'Unknown or expired MCP session' });
+    return;
   }
+  activeMcpSessions.delete(incomingSession);
   res.status(204).end();
 });
 
 mcpRouter.post('/', async (req, res) => {
   const incomingSession = req.header('mcp-session-id');
   const incomingProto = req.header('mcp-protocol-version');
+  const isInitializeCall = Array.isArray(req.body)
+    ? req.body.some((item) => item && typeof item === 'object' && (item as { method?: string }).method === 'initialize')
+    : Boolean(req.body && typeof req.body === 'object' && (req.body as { method?: string }).method === 'initialize');
+
+  if (incomingSession && !isInitializeCall) {
+    if (!activeMcpSessions.has(incomingSession)) {
+      res.status(404).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: { code: -32001, message: 'Unknown or expired MCP session' },
+      });
+      return;
+    }
+    activeMcpSessions.set(incomingSession, Date.now());
+  }
   if (incomingSession) {
     res.setHeader('Mcp-Session-Id', incomingSession);
   }

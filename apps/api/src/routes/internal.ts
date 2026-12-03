@@ -39,9 +39,37 @@ const completeBodySchema = z.object({
   sha256: z.string().trim().regex(/^[a-f0-9]{64}$/i).optional(),
 });
 
+const RENDER_LEASE_MS =
+  Math.max(30, Number(process.env.RENDER_LEASE_SECONDS || 120)) * 1000;
+
+async function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+function isLeaseValid(
+  row: Record<string, unknown> | undefined,
+  leaseToken: string,
+  nowIso: string,
+): row is Record<string, unknown> {
+  if (!row || row.status !== 'running' || row.lease_token !== leaseToken) {
+    return false;
+  }
+  if (row.lease_expires_at && String(row.lease_expires_at) < nowIso) {
+    return false;
+  }
+  return true;
+}
+
 const failBodySchema = z.object({
   workerId: z.string().trim().min(1).max(128).optional(),
   leaseToken: z.string().min(1),
+  stage: z.string().trim().min(1).max(64).optional(),
   errorCode: z.string().trim().min(1).max(128).optional(),
   errorMessage: z.string().trim().max(4000).optional(),
   retryable: z.boolean().optional(),
@@ -102,7 +130,7 @@ internalRouter.post('/render-jobs/claim', (req, res) => {
   }
 
   const nowIso = new Date().toISOString();
-  const leaseExpiresAt = new Date(Date.now() + 60_000).toISOString();
+  const leaseExpiresAt = new Date(Date.now() + RENDER_LEASE_MS).toISOString();
 
   db.exec('BEGIN IMMEDIATE');
   try {
@@ -229,16 +257,16 @@ internalRouter.post('/render-jobs/:jobId/heartbeat', (req, res) => {
   }
   const body = parsed.data as RenderHeartbeatRequest;
 
+  const nowIso = new Date().toISOString();
   const row = db
     .prepare('SELECT * FROM jobs WHERE id = ?')
     .get(jobId) as Record<string, unknown> | undefined;
-  if (!row || row.status !== 'running' || row.lease_token !== body.leaseToken) {
+  if (!isLeaseValid(row, body.leaseToken, nowIso)) {
     res.status(409).json({ error: 'Invalid or expired leaseToken' });
     return;
   }
 
-  const nowIso = new Date().toISOString();
-  const leaseExpiresAt = new Date(Date.now() + 60_000).toISOString();
+  const leaseExpiresAt = new Date(Date.now() + RENDER_LEASE_MS).toISOString();
   db.prepare(
     `UPDATE jobs
      SET stage = ?, progress = ?, lease_expires_at = ?, updated_at = ?
@@ -267,87 +295,96 @@ internalRouter.post('/render-jobs/:jobId/heartbeat', (req, res) => {
   res.json({ leaseExpiresAt });
 });
 
-internalRouter.post('/render-jobs/:jobId/complete', (req, res) => {
-  const { jobId } = req.params;
-  const parsed = completeBodySchema.safeParse(req.body ?? {});
-  if (!parsed.success) {
-    res.status(400).json({
-      error: 'Invalid complete payload',
-      details: parsed.error.flatten(),
-    });
-    return;
-  }
-  const body = parsed.data as RenderCompleteRequest & { sha256?: string };
-  const nowIso = new Date().toISOString();
-
-  const row = db
-    .prepare('SELECT * FROM jobs WHERE id = ?')
-    .get(jobId) as Record<string, unknown> | undefined;
-  if (!row || row.status !== 'running' || row.lease_token !== body.leaseToken) {
-    res.status(409).json({ error: 'Invalid or expired leaseToken' });
-    return;
-  }
-
-  const attemptRow = db
-    .prepare(
-      `SELECT * FROM render_attempts
-       WHERE job_id = ? AND lease_token = ? AND output_key = ? AND status = 'running'`,
-    )
-    .get(jobId, body.leaseToken, body.outputKey) as Record<string, unknown> | undefined;
-
-  if (!attemptRow) {
-    res.status(409).json({ error: 'Output key does not match active render attempt' });
-    return;
-  }
-
-  const absOutputPath = resolveStoragePath(body.outputKey);
-  if (!fs.existsSync(absOutputPath)) {
-    res.status(400).json({ error: 'Uploaded render output missing from storage' });
-    return;
-  }
-
-  const diskStat = fs.statSync(absOutputPath);
-  if (diskStat.size !== body.sizeBytes) {
-    res.status(400).json({
-      error: `Uploaded render output size mismatch (disk=${diskStat.size}, reported=${body.sizeBytes})`,
-    });
-    return;
-  }
-  if (body.sha256) {
-    const actualSha = crypto
-      .createHash('sha256')
-      .update(fs.readFileSync(absOutputPath))
-      .digest('hex');
-    if (actualSha.toLowerCase() !== body.sha256.toLowerCase()) {
-      res.status(400).json({ error: 'Uploaded render output SHA-256 mismatch' });
+internalRouter.post('/render-jobs/:jobId/complete', async (req, res) => {
+  try {
+    const { jobId } = req.params;
+    const parsed = completeBodySchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({
+        error: 'Invalid complete payload',
+        details: parsed.error.flatten(),
+      });
       return;
     }
+    const body = parsed.data as RenderCompleteRequest & { sha256?: string };
+    const nowIso = new Date().toISOString();
+
+    const row = db
+      .prepare('SELECT * FROM jobs WHERE id = ?')
+      .get(jobId) as Record<string, unknown> | undefined;
+    if (!isLeaseValid(row, body.leaseToken, nowIso)) {
+      res.status(409).json({ error: 'Invalid or expired leaseToken' });
+      return;
+    }
+
+    const attemptRow = db
+      .prepare(
+        `SELECT * FROM render_attempts
+         WHERE job_id = ? AND lease_token = ? AND output_key = ? AND status = 'running'`,
+      )
+      .get(jobId, body.leaseToken, body.outputKey) as Record<string, unknown> | undefined;
+
+    if (!attemptRow) {
+      res.status(409).json({ error: 'Output key does not match active render attempt' });
+      return;
+    }
+
+    const absOutputPath = resolveStoragePath(body.outputKey);
+    if (!fs.existsSync(absOutputPath)) {
+      res.status(400).json({ error: 'Uploaded render output missing from storage' });
+      return;
+    }
+
+    const diskStat = fs.statSync(absOutputPath);
+    if (diskStat.size !== body.sizeBytes) {
+      res.status(400).json({
+        error: `Uploaded render output size mismatch (disk=${diskStat.size}, reported=${body.sizeBytes})`,
+      });
+      return;
+    }
+    if (body.sha256) {
+      const actualSha = await computeFileSha256(absOutputPath);
+      if (actualSha.toLowerCase() !== body.sha256.toLowerCase()) {
+        res.status(400).json({ error: 'Uploaded render output SHA-256 mismatch' });
+        return;
+      }
+    }
+
+    const resultJson = JSON.stringify({
+      outputKey: body.outputKey,
+      durationMs: body.durationMs,
+      width: body.width,
+      height: body.height,
+      sizeBytes: body.sizeBytes,
+      videoCodec: body.videoCodec,
+      audioCodec: body.audioCodec,
+    });
+
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare(
+        `UPDATE render_attempts
+         SET status = 'succeeded', finished_at = ?
+         WHERE id = ?`,
+      ).run(nowIso, String(attemptRow.id));
+
+      db.prepare(
+        `UPDATE jobs
+         SET status = 'succeeded', stage = 'completed', progress = 1,
+             result_json = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?
+         WHERE id = ?`,
+      ).run(resultJson, nowIso, jobId);
+      db.exec('COMMIT');
+    } catch (txErr) {
+      db.exec('ROLLBACK');
+      throw txErr;
+    }
+
+    res.json({ ok: true, jobId, outputKey: body.outputKey });
+  } catch (err) {
+    console.error('[internal/complete] Failed:', err);
+    res.status(500).json({ error: 'Failed to finalize render job' });
   }
-
-  const resultJson = JSON.stringify({
-    outputKey: body.outputKey,
-    durationMs: body.durationMs,
-    width: body.width,
-    height: body.height,
-    sizeBytes: body.sizeBytes,
-    videoCodec: body.videoCodec,
-    audioCodec: body.audioCodec,
-  });
-
-  db.prepare(
-    `UPDATE render_attempts
-     SET status = 'succeeded', finished_at = ?
-     WHERE id = ?`,
-  ).run(nowIso, String(attemptRow.id));
-
-  db.prepare(
-    `UPDATE jobs
-     SET status = 'succeeded', stage = 'completed', progress = 1,
-         result_json = ?, lease_token = NULL, lease_expires_at = NULL, updated_at = ?
-     WHERE id = ?`,
-  ).run(resultJson, nowIso, jobId);
-
-  res.json({ ok: true, jobId, outputKey: body.outputKey });
 });
 
 internalRouter.post('/render-jobs/:jobId/fail', (req, res) => {
@@ -366,7 +403,7 @@ internalRouter.post('/render-jobs/:jobId/fail', (req, res) => {
   const row = db
     .prepare('SELECT * FROM jobs WHERE id = ?')
     .get(jobId) as Record<string, unknown> | undefined;
-  if (!row || row.status !== 'running' || row.lease_token !== body.leaseToken) {
+  if (!isLeaseValid(row, body.leaseToken, nowIso)) {
     res.status(409).json({ error: 'Invalid or expired leaseToken' });
     return;
   }

@@ -199,22 +199,31 @@ export const AvatarStudioPanel: React.FC<AvatarStudioPanelProps> = ({
     }, 60);
   }, [preselectedImageAsset]);
 
-  // Cleanup local object URLs
+  // Cleanup local object URLs independently so changing one preview does not revoke others (F-06)
   useEffect(() => {
     return () => {
       if (primaryPreview?.startsWith('blob:')) URL.revokeObjectURL(primaryPreview);
+    };
+  }, [primaryPreview]);
+
+  useEffect(() => {
+    return () => {
       lookPreviews.forEach((u) => {
         if (u.startsWith('blob:')) URL.revokeObjectURL(u);
       });
+    };
+  }, [lookPreviews]);
+
+  useEffect(() => {
+    return () => {
       if (voicePreview?.startsWith('blob:')) URL.revokeObjectURL(voicePreview);
     };
-  }, [primaryPreview, lookPreviews, voicePreview]);
+  }, [voicePreview]);
 
   const handlePrimaryFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
     onClearPreselected?.();
-    if (primaryPreview?.startsWith('blob:')) URL.revokeObjectURL(primaryPreview);
     setPrimaryFile(file);
     setPrimaryPreview(URL.createObjectURL(file));
     if (!name.trim()) {
@@ -224,11 +233,15 @@ export const AvatarStudioPanel: React.FC<AvatarStudioPanelProps> = ({
   };
 
   const handleLookFilesChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []).slice(0, 3);
+    const allFiles = Array.from(e.target.files ?? []);
+    const files = allFiles.slice(0, 6);
     if (files.length === 0) return;
-    lookPreviews.forEach((u) => {
-      if (u.startsWith('blob:')) URL.revokeObjectURL(u);
-    });
+    if (allFiles.length > 6) {
+      setBanner({
+        tone: 'info',
+        text: `最多支持上传 6 张辅助造型图，已自动选取前 6 张（共选择 ${allFiles.length} 张）。`,
+      });
+    }
     setLookFiles(files);
     setLookPreviews(files.map((f) => URL.createObjectURL(f)));
     e.target.value = '';
@@ -237,7 +250,6 @@ export const AvatarStudioPanel: React.FC<AvatarStudioPanelProps> = ({
   const handleVoiceFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (voicePreview?.startsWith('blob:')) URL.revokeObjectURL(voicePreview);
     setCreateVoiceAssetId('');
     setVoiceFile(file);
     setVoicePreview(URL.createObjectURL(file));

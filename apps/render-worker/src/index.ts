@@ -47,10 +47,16 @@ function resolveWorkerToken(): string {
   return '';
 }
 
-const workerToken = resolveWorkerToken();
+let workerToken = resolveWorkerToken();
 const workerId = process.env.WORKER_ID || 'local-win-worker-1';
 const pollMs = Number(process.env.WORKER_POLL_MS || 2000);
 const forceRebundle = process.env.FORCE_REBUNDLE === 'true';
+const renderConcurrency = Math.max(1, Math.min(4, Number(process.env.RENDER_CONCURRENCY || 2)));
+const offthreadVideoCacheSizeInBytes = Math.max(
+  64 * 1024 * 1024,
+  Number(process.env.REMOTION_OFFTHREAD_VIDEO_CACHE_BYTES || 256 * 1024 * 1024),
+);
+const renderFrameTimeoutMs = Math.max(30_000, Number(process.env.RENDER_FRAME_TIMEOUT_MS || 120_000));
 
 fs.mkdirSync(tempDir, { recursive: true });
 fs.mkdirSync(bundlesDir, { recursive: true });
@@ -96,6 +102,9 @@ async function ensureTemplateBundle(): Promise<string> {
 }
 
 async function apiPost<T>(endpoint: string, body: unknown): Promise<{ status: number; data?: T }> {
+  if (!workerToken) {
+    workerToken = resolveWorkerToken();
+  }
   const resp = await fetch(`${apiBase}${endpoint}`, {
     method: 'POST',
     headers: {
@@ -207,6 +216,9 @@ async function processJob(
       outputLocation: outMp4,
       inputProps,
       browserExecutable,
+      concurrency: renderConcurrency,
+      offthreadVideoCacheSizeInBytes,
+      timeoutInMilliseconds: renderFrameTimeoutMs,
       cancelSignal,
       onProgress: ({ progress: p }) => {
         progress = Number((0.15 + p * 0.7).toFixed(3));

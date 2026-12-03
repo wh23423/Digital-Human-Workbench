@@ -388,6 +388,18 @@ async function fetchBreezeJson(
         undefined;
       if (!resp.ok) {
         const err = await parseBreezeErrorResponse(resp);
+        const shouldRetryHttp =
+          method === 'GET' &&
+          attempt < maxAttempts &&
+          (resp.status === 429 || (resp.status >= 500 && resp.status < 600));
+        if (shouldRetryHttp) {
+          const retryDelayMs =
+            resp.status === 429 && err.retryAfterSec
+              ? Math.min(err.retryAfterSec * 1000, 5000)
+              : attempt * 400;
+          await new Promise((r) => setTimeout(r, retryDelayMs));
+          continue;
+        }
         return {
           ok: false,
           status: resp.status,

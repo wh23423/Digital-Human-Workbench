@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
+import type { DraftRecord, JobRecord } from '@dh/shared';
 import {
   type AvatarClipsProgress,
   type ProjectAvatarClipOutput,
+  type ProjectRenderOutput,
   buildStorageDownloadHref,
   formatApiError,
   openLocalFolder,
@@ -10,6 +12,7 @@ import {
 export interface VideoPreviewStudioProps {
   projectId: string;
   clips: ProjectAvatarClipOutput[];
+  renderedOutputs?: ProjectRenderOutput[];
   selectedClipId: string | null;
   onSelectClip: (clipId: string) => void;
   avatarGenProgress: AvatarClipsProgress | null;
@@ -17,6 +20,12 @@ export interface VideoPreviewStudioProps {
   canGenerate: boolean;
   busy: string | null;
   onGenerate: () => void;
+  draft?: DraftRecord | null;
+  timelineDirty?: boolean;
+  renderJob?: JobRecord | null;
+  renderDownloadUrl?: string | null;
+  renderError?: string | null;
+  onSubmitRender?: () => void;
   onRefresh: () => Promise<void> | void;
   onOpenOutputsCenter: () => void;
 }
@@ -99,6 +108,7 @@ const IconVideo: React.FC = () => (
 export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
   projectId,
   clips,
+  renderedOutputs = [],
   selectedClipId,
   onSelectClip,
   avatarGenProgress,
@@ -106,6 +116,12 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
   canGenerate,
   busy,
   onGenerate,
+  draft,
+  timelineDirty = false,
+  renderJob,
+  renderDownloadUrl,
+  renderError,
+  onSubmitRender,
   onRefresh,
   onOpenOutputsCenter,
 }) => {
@@ -149,6 +165,10 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
   };
 
   const isRunning = avatarGenProgress?.status === 'running';
+  const isRendering =
+    renderJob?.status === 'queued' || renderJob?.status === 'running';
+  const renderPct = Math.round((renderJob?.progress ?? 0) * 100);
+  const latestRender = renderedOutputs[0] ?? null;
 
   return (
     <section className="glass-card" id="step4-video-preview">
@@ -223,6 +243,78 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
           </button>
         </div>
       ) : null}
+
+      {/* F-11: Final Remotion Render & Subtitle/B-roll/Music Export Bar */}
+      <div
+        className="vprev-live-banner"
+        style={{ marginBottom: 14 }}
+        data-testid="step4-render-bar"
+      >
+        <div className="vprev-live-row" style={{ alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
+            <strong>最终成片合成导出（烧录字幕 / B-roll 混剪 / 配乐）</strong>
+            <span className="muted" style={{ fontSize: 12 }}>
+              {draft
+                ? `当前草稿版本 Rev.${draft.revision}${timelineDirty ? '（有未保存的字幕/配乐改动，导出时将自动保存）' : ''}`
+                : '请先在步骤 3 生成草稿或数字人口播后再导出最终成片'}
+            </span>
+          </div>
+          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+            {onSubmitRender ? (
+              <button
+                type="button"
+                className="btn-glow btn-sm"
+                data-testid="step4-submit-render-btn"
+                disabled={Boolean(busy) || !draft || isRendering}
+                onClick={onSubmitRender}
+              >
+                {isRendering
+                  ? `渲染中 ${renderPct}%...`
+                  : timelineDirty
+                    ? '保存并导出最终成片'
+                    : '合成并导出最终成片'}
+              </button>
+            ) : null}
+            {renderDownloadUrl || latestRender?.downloadUrl ? (
+              <a
+                className="btn-glow btn-glow-success btn-sm"
+                data-testid="step4-render-download-link"
+                href={buildStorageDownloadHref(
+                  renderDownloadUrl || latestRender!.downloadUrl,
+                  `final_render_${projectId}.mp4`,
+                )}
+                download={`final_render_${projectId}.mp4`}
+              >
+                <IconDownload />
+                下载最终成片
+              </a>
+            ) : null}
+          </div>
+        </div>
+        {isRendering ? (
+          <>
+            <div className="avatar-progress-track" style={{ marginTop: 8 }}>
+              <div
+                className="avatar-progress-fill"
+                style={{ width: `${Math.max(4, renderPct)}%` }}
+              />
+            </div>
+            <div className="vprev-live-detail">
+              任务 {renderJob?.id} · 阶段：{renderJob?.stage || renderJob?.status} · {renderPct}%
+            </div>
+          </>
+        ) : null}
+        {renderJob?.status === 'succeeded' ? (
+          <div className="vprev-live-detail" style={{ color: 'var(--ok, #34d399)', marginTop: 6 }}>
+            最终成片已渲染完成（任务 {renderJob.id}），包含已保存的字幕、B-roll 与配乐。
+          </div>
+        ) : null}
+        {renderError ? (
+          <div className="vprev-live-detail" style={{ color: 'var(--danger, #f87171)', marginTop: 6 }}>
+            渲染失败：{renderError}
+          </div>
+        ) : null}
+      </div>
 
       {activeClip ? (
         <div className="vprev-stage">

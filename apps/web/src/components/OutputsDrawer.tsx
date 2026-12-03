@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useDrawerFocusTrap } from '../hooks/useDrawerFocusTrap.js';
 import {
   type ProjectOutputsResponse,
   buildStorageDownloadHref,
@@ -66,6 +67,7 @@ export const OutputsDrawer: React.FC<OutputsDrawerProps> = ({
     };
   }, [open, onClose]);
 
+  const drawerRef = useDrawerFocusTrap(open);
   if (!open) return null;
 
   const renders = outputs?.renders ?? [];
@@ -95,6 +97,8 @@ export const OutputsDrawer: React.FC<OutputsDrawerProps> = ({
 
   return (
     <div
+      ref={drawerRef}
+      tabIndex={-1}
       className="agent-drawer-backdrop"
       role="dialog"
       aria-modal="true"

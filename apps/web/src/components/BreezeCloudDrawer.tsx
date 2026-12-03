@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useDrawerFocusTrap } from '../hooks/useDrawerFocusTrap.js';
 import type {
   BreezeCloudAuthStatus,
   BreezeCloudModelId,
@@ -153,6 +154,7 @@ export const BreezeCloudDrawer: React.FC<BreezeCloudDrawerProps> = ({
     };
   }, [open, onClose]);
 
+  const drawerRef = useDrawerFocusTrap(open);
   if (!open) return null;
 
   const isInitialLoading = !status && !drawerError;
@@ -244,6 +246,8 @@ export const BreezeCloudDrawer: React.FC<BreezeCloudDrawerProps> = ({
 
   return (
     <div
+      ref={drawerRef}
+      tabIndex={-1}
       className="agent-drawer-backdrop heygen-drawer-backdrop"
       data-testid="breeze-cloud-drawer-backdrop"
       data-drawer="breeze-cloud"

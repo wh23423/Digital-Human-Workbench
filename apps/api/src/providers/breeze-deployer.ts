@@ -166,6 +166,13 @@ let deployState: BreezeDeployState = {
 
 let activeChild: ChildProcess | null = null;
 let cancelRequested = false;
+let activeRunId = 0;
+
+function assertRunActive(runId: number): void {
+  if (cancelRequested || runId !== activeRunId) {
+    throw new Error('DEPLOY_CANCELLED');
+  }
+}
 
 function cloneDeployState(): BreezeDeployState {
   return {
@@ -327,7 +334,15 @@ export function isBreezeModelComplete(modelDir = config.breezeModelDir): boolean
       return false;
     }
   }
-  return true;
+  const singleSafetensors = path.join(modelDir, 'model.safetensors');
+  if (fs.existsSync(singleSafetensors)) {
+    return fs.statSync(singleSafetensors).size >= 1024 * 1024;
+  }
+  const singleBin = path.join(modelDir, 'pytorch_model.bin');
+  if (fs.existsSync(singleBin)) {
+    return fs.statSync(singleBin).size >= 1024 * 1024;
+  }
+  return false;
 }
 
 async function probeGpuQuick(): Promise<{
@@ -614,7 +629,11 @@ function killProcessTree(proc: ChildProcess): void {
         windowsHide: true,
       });
     } else {
-      proc.kill('SIGTERM');
+      try {
+        process.kill(-proc.pid, 'SIGTERM');
+      } catch {
+        proc.kill('SIGTERM');
+      }
     }
   } catch {
     // ignore
@@ -626,6 +645,7 @@ export function cancelBreezeLocalDeploy(): BreezeDeployState {
     return cloneDeployState();
   }
   cancelRequested = true;
+  activeRunId += 1;
   if (activeChild) {
     killProcessTree(activeChild);
     activeChild = null;
@@ -646,10 +666,11 @@ function runStreamingCommand(
     cwd?: string;
     env?: NodeJS.ProcessEnv;
     onLine?: (line: string) => void;
+    runId?: number;
   } = {},
 ): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (cancelRequested) {
+    if (cancelRequested || (options.runId !== undefined && options.runId !== activeRunId)) {
       reject(new Error('DEPLOY_CANCELLED'));
       return;
     }
@@ -659,6 +680,7 @@ function runStreamingCommand(
       env: { ...process.env, ...options.env },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
+      detached: process.platform !== 'win32',
     });
     activeChild = proc;
 
@@ -889,14 +911,19 @@ print(f"[HF] 模型权重下载并校验完成: {path}", flush=True)
 async function runDeployPipeline(options: {
   mirror: BreezeDeployMirror;
   forceVerifyModel?: boolean;
+  runId: number;
 }): Promise<void> {
+  const { runId } = options;
   try {
+    assertRunActive(runId);
     // Stage 1: Preflight
     setStep('preflight', 'running', '正在检查 Python、磁盘空间与下载源连通性...', 5);
     appendLog(`开始本地部署 Breeze TTS 2，目标运行目录：${config.runtimeRoot}`);
 
     const preflight = await getBreezeDeployPreflight();
+    assertRunActive(runId);
     const py = await detectPython();
+    assertRunActive(runId);
     if (!py || !py.supported) {
       throw new Error(
         py
@@ -922,10 +949,15 @@ async function runDeployPipeline(options: {
     setStep('preflight', 'done', `Python ${py.version} 就绪 · 下载源 ${primaryHfEndpoint}`, 12);
 
     // Stage 2: Source Code & workbench_server.py
+    assertRunActive(runId);
     setStep('source', 'running', '正在准备 Breeze TTS 2 推理源码与本地服务脚本...', 16);
+    const inferDir = path.join(config.breezeDir, 'breeze_infer');
+    const modelsDir = path.join(config.breezeDir, 'models');
     const hasSource =
-      fs.existsSync(path.join(config.breezeDir, 'breeze_infer')) &&
-      fs.existsSync(path.join(config.breezeDir, 'models'));
+      fs.existsSync(inferDir) &&
+      fs.existsSync(modelsDir) &&
+      fs.readdirSync(inferDir).length > 0 &&
+      fs.readdirSync(modelsDir).length > 0;
 
     if (hasSource) {
       appendLog(`检测到已有 Breeze 源码目录 (${config.breezeDir})，跳过克隆。`);
@@ -934,27 +966,30 @@ async function runDeployPipeline(options: {
       let cloned = false;
       if (preflight.tools.gitFound) {
         try {
-          if (fs.existsSync(config.breezeDir)) {
-            fs.rmSync(config.breezeDir, { recursive: true, force: true });
+          const resolvedBreeze = path.resolve(config.breezeDir);
+          const resolvedRuntime = path.resolve(config.runtimeRoot);
+          if (
+            fs.existsSync(resolvedBreeze) &&
+            resolvedBreeze.startsWith(resolvedRuntime + path.sep)
+          ) {
+            fs.rmSync(resolvedBreeze, { recursive: true, force: true });
           }
           appendLog(`正在克隆官方仓库：${BREEZE_GIT_URL}`);
-          await runStreamingCommand('git', [
-            'clone',
-            '--depth',
-            '1',
-            '--progress',
-            BREEZE_GIT_URL,
-            config.breezeDir,
-          ]);
+          await runStreamingCommand(
+            'git',
+            ['clone', '--depth', '1', '--progress', BREEZE_GIT_URL, config.breezeDir],
+            { runId },
+          );
           cloned = true;
         } catch (gitErr) {
-          if (cancelRequested) throw gitErr;
+          assertRunActive(runId);
           appendLog(
             `git clone 失败 (${gitErr instanceof Error ? gitErr.message : String(gitErr)})，自动切换 HTTPS ZIP 直下...`,
           );
         }
       }
       if (!cloned) {
+        assertRunActive(runId);
         await downloadAndExtractBreezeZip(config.breezeDir);
       }
     }
@@ -1048,21 +1083,16 @@ async function runDeployPipeline(options: {
           appendLog(`优先使用清华 PyPI 镜像安装依赖：${extraDeps.join(', ')}`);
           await runStreamingCommand(
             config.breezePython,
-            [
-              ...basePipArgs,
-              '-i',
-              PYPI_MIRROR_URL,
-              '--trusted-host',
-              'pypi.tuna.tsinghua.edu.cn',
-            ],
-            { cwd: config.breezeDir, env: pipEnv },
+            [...basePipArgs, '-i', PYPI_MIRROR_URL],
+            { cwd: config.breezeDir, env: pipEnv, runId },
           );
         } catch (mirrorErr) {
-          if (cancelRequested) throw mirrorErr;
+          assertRunActive(runId);
           appendLog('清华 PyPI 镜像安装受阻，自动切换官方 PyPI 重试...');
           await runStreamingCommand(config.breezePython, basePipArgs, {
             cwd: config.breezeDir,
             env: pipEnv,
+            runId,
           });
         }
       } else {
@@ -1070,6 +1100,7 @@ async function runDeployPipeline(options: {
         await runStreamingCommand(config.breezePython, basePipArgs, {
           cwd: config.breezeDir,
           env: pipEnv,
+          runId,
         });
       }
       setStep('deps', 'done', 'PyTorch CUDA 与全部推理依赖安装完成', 56);
@@ -1135,6 +1166,7 @@ print("VERIFY_OK " + json.dumps(info, ensure_ascii=False), flush=True)
       },
     );
 
+    assertRunActive(runId);
     setStep('verify', 'done', '本地 Breeze TTS 2 推理链路校验通过', 100);
     deployState.status = 'completed';
     deployState.stage = 'completed';
@@ -1144,7 +1176,11 @@ print("VERIFY_OK " + json.dumps(info, ensure_ascii=False), flush=True)
     deployState.updatedAt = deployState.finishedAt;
     appendLog('全部步骤已完成！可点击「立即预热 GPU」加载模型到显存。');
   } catch (err) {
-    if (cancelRequested || (err instanceof Error && err.message === 'DEPLOY_CANCELLED')) {
+    if (
+      cancelRequested ||
+      runId !== activeRunId ||
+      (err instanceof Error && err.message === 'DEPLOY_CANCELLED')
+    ) {
       return;
     }
     const msg = err instanceof Error ? err.message : String(err);
@@ -1173,6 +1209,7 @@ export function startBreezeLocalDeploy(options?: {
 
   const mirror: BreezeDeployMirror = options?.mirror || 'auto';
   cancelRequested = false;
+  const runId = ++activeRunId;
   const now = new Date().toISOString();
   deployState = {
     status: 'running',
@@ -1192,6 +1229,7 @@ export function startBreezeLocalDeploy(options?: {
   void runDeployPipeline({
     mirror,
     forceVerifyModel: Boolean(options?.forceVerifyModel),
+    runId,
   });
 
   return cloneDeployState();

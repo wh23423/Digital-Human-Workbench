@@ -297,18 +297,6 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
     return () => releaseMic();
   }, [releaseMic]);
 
-  useEffect(() => {
-    if (!modalOpen) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && !recordingKey && !auditionRunning && !savingVoice) {
-        releaseMic();
-        setModalOpen(false);
-      }
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [modalOpen, recordingKey, auditionRunning, savingVoice, releaseMic]);
-
   const updateScene = (key: SceneSlotState['key'], patch: Partial<SceneSlotState>) => {
     setScenes((prev) => prev.map((s) => (s.key === key ? { ...s, ...patch } : s)));
   };
@@ -706,6 +694,32 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
     }
     setModalOpen(false);
   };
+
+  useEffect(() => {
+    if (!modalOpen) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !recordingKey && !auditionRunning && !savingVoice) {
+        releaseMic();
+        if (isCloudEngine && candidates.some((c) => c.cloudVoiceId)) {
+          void cleanupPendingTempCloudVoices(null);
+          setCandidates([]);
+          setPickedCandidate(null);
+        }
+        setModalOpen(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [
+    modalOpen,
+    recordingKey,
+    auditionRunning,
+    savingVoice,
+    releaseMic,
+    isCloudEngine,
+    candidates,
+    cleanupPendingTempCloudVoices,
+  ]);
 
   const isDirection = variant === 'direction';
 

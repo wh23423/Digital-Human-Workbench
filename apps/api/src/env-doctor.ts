@@ -299,6 +299,24 @@ export async function runEnvDoctorCheck(): Promise<EnvDoctorReport> {
     repairAction: 'chromium',
   });
 
+  // 7. Optional Python / Kaikou DSP audio refinement (K-04)
+  const pyBin = process.platform === 'win32' ? 'python' : 'python3';
+  const pyProbe = await probeBinaryVersion(pyBin);
+  const fallbackPyProbe =
+    !pyProbe.ok && process.platform !== 'win32' ? await probeBinaryVersion('python') : null;
+  const effectivePy = pyProbe.ok ? pyProbe : fallbackPyProbe?.ok ? fallbackPyProbe : pyProbe;
+  items.push({
+    key: 'python_kaikou_dsp',
+    label: 'Python 音质精修环境（可选）',
+    status: effectivePy.ok ? 'pass' : 'warn',
+    current: effectivePy.ok ? `已检测到 ${effectivePy.version}` : '未检测到 Python',
+    required: '可选 · 仅参考音频降噪精修需要（pip install librosa pyloudnorm soundfile scipy）',
+    detail: effectivePy.ok
+      ? '如使用参考音频精修，请确保已安装 librosa、pyloudnorm、soundfile、scipy。'
+      : '未安装 Python 不影响云端语音合成、克隆与视频生成；如需本地音质精修请安装 Python 3.10–3.12 及上述依赖。',
+    repairable: false,
+  });
+
   const passCount = items.filter((i) => i.status === 'pass').length;
   const warnCount = items.filter((i) => i.status === 'warn').length;
   const failCount = items.filter((i) => i.status === 'fail').length;

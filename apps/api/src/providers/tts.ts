@@ -695,6 +695,7 @@ async function synthesizeSingleChunk(
   wordTimestamps?: BreezeCloudWordTimestamp[];
 }> {
   const preferredEngine = resolvePreferredTtsEngine(params.engine);
+  const explicitEngine = Boolean(params.engine);
   const speed = params.speed ?? 1.0;
   const t0 = Date.now();
 
@@ -712,6 +713,11 @@ async function synthesizeSingleChunk(
         inferenceMs: localRes.inferenceMs ?? Date.now() - t0,
         appliedNativeSpeed: false,
       };
+    }
+    if (explicitEngine) {
+      throw new Error(
+        '本机 Breeze TTS 2 服务未就绪或合成失败，请先部署/启动本机 GPU 引擎，或切换为 Breeze 云端 / Edge-TTS 引擎',
+      );
     }
   } else if (preferredEngine === 'breeze-api') {
     const cloudRes = await synthesizeWithBreezeApi(
@@ -735,6 +741,9 @@ async function synthesizeSingleChunk(
         appliedNativeSpeed: true,
       };
     }
+    if (explicitEngine) {
+      throw new Error('Edge-TTS 语音合成失败，请检查网络连接或切换其他语音引擎');
+    }
   }
 
   const edgeVoice = params.voice || 'zh-CN-XiaoxiaoNeural';
@@ -752,12 +761,9 @@ async function synthesizeSingleChunk(
       appliedNativeSpeed: false,
     };
   }
-  await synthesizeFallbackWav(chunkText, outputPath);
-  return {
-    provider: 'local-ffmpeg-tone',
-    inferenceMs: Date.now() - t0,
-    appliedNativeSpeed: false,
-  };
+  throw new Error(
+    '所有语音合成引擎均不可用（本机引擎未启动、Edge-TTS 网络不可达且系统语音不可用），请配置 Breeze 云端 API Key 或上传录音文件',
+  );
 }
 
 export async function generateNarrationAudio(

@@ -335,7 +335,10 @@ test('Env Doctor: /api/system/env-check and /api/system/env-repair return struct
   assert.equal(checkResp.status, 200);
   const report = await checkResp.json();
   assert.ok(Array.isArray(report.items) && report.items.length >= 5);
-  assert.equal(report.appVersion, '1.0.2');
+  const pkgVersion = JSON.parse(
+    fs.readFileSync(path.resolve(config.repoRoot, 'package.json'), 'utf8'),
+  ).version;
+  assert.equal(report.appVersion, pkgVersion);
 
   const repairResp = await fetch(`${apiBaseUrl}/api/system/env-repair`, {
     method: 'POST',

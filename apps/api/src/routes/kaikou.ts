@@ -25,22 +25,60 @@ const execFileAsync = promisify(execFile);
 
 export const kaikouRouter: express.Router = express.Router();
 
+const TEMP_CLOUD_VOICE_TTL_MS = 2 * 60 * 60 * 1000;
+const trackedTempCloudVoices = new Map<string, number>();
+
+function registerTempCloudVoice(voiceId: string): void {
+  const now = Date.now();
+  for (const [id, exp] of trackedTempCloudVoices.entries()) {
+    if (exp <= now) trackedTempCloudVoices.delete(id);
+  }
+  trackedTempCloudVoices.set(voiceId, now + TEMP_CLOUD_VOICE_TTL_MS);
+}
+
+function isTrackedTempCloudVoice(voiceId: string): boolean {
+  const exp = trackedTempCloudVoices.get(voiceId);
+  if (exp === undefined) return false;
+  if (exp <= Date.now()) {
+    trackedTempCloudVoices.delete(voiceId);
+    return false;
+  }
+  return true;
+}
+
 function getKaikouDspScript(): string {
   return path.join(config.repoRoot, 'apps/api/scripts/kaikou_dsp.py');
 }
 
+function getPythonCandidates(): string[] {
+  const envPy = process.env.PYTHON_BIN?.trim();
+  const base = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+  return envPy ? [envPy, ...base] : base;
+}
+
 async function runKaikouDsp<T>(args: string[]): Promise<T> {
   const script = getKaikouDspScript();
-  const { stdout } = await execFileAsync('python', [script, ...args], {
-    maxBuffer: 4 * 1024 * 1024,
-    timeout: 120_000,
-  });
-  const lines = stdout
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const lastLine = lines[lines.length - 1] || '{}';
-  return JSON.parse(lastLine) as T;
+  let lastErr: unknown;
+  for (const pyBin of getPythonCandidates()) {
+    try {
+      const { stdout } = await execFileAsync(pyBin, [script, ...args], {
+        maxBuffer: 4 * 1024 * 1024,
+        timeout: 120_000,
+      });
+      const lines = stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(Boolean);
+      const lastLine = lines[lines.length - 1] || '{}';
+      return JSON.parse(lastLine) as T;
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      lastErr = err;
+      if (code === 'ENOENT') continue;
+      throw err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error('Python runtime not found');
 }
 
 kaikouRouter.get('/status', async (_req, res) => {
@@ -88,6 +126,10 @@ kaikouRouter.post('/clean-ref', async (req, res) => {
   }
 
   const srcAsset = mapAssetRow(row);
+  if (!srcAsset.mimeType.startsWith('audio/') && !srcAsset.mimeType.startsWith('video/')) {
+    res.status(400).json({ error: '请选择有效的音频或视频素材进行音质精修' });
+    return;
+  }
   const srcPath = resolveStoragePath(srcAsset.storageKey);
   if (!fs.existsSync(srcPath)) {
     res.status(404).json({ error: '音频文件在本地磁盘中不存在' });
@@ -163,6 +205,7 @@ kaikouRouter.post('/clean-ref', async (req, res) => {
       report,
     });
   } catch (err) {
+    console.error('[kaikou/clean-ref] Failed:', err);
     if (fs.existsSync(dstPath)) {
       try {
         fs.rmSync(dstPath, { force: true });
@@ -170,8 +213,30 @@ kaikouRouter.post('/clean-ref', async (req, res) => {
         // ignore
       }
     }
-    res.status(500).json({
-      error: `kaikou 音质精修失败：${err instanceof Error ? err.message : String(err)}`,
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const errCode = (err as NodeJS.ErrnoException)?.code;
+    const isMissingDsp =
+      errCode === 'ENOENT' ||
+      rawMsg.includes('Python runtime not found') ||
+      rawMsg.includes('ModuleNotFoundError') ||
+      rawMsg.includes('No module named');
+    if (isMissingDsp) {
+      res.status(422).json({
+        code: 'KAIKOU_DSP_NOT_INSTALLED',
+        error:
+          '本机未安装 Python 音质精修依赖（librosa / pyloudnorm / soundfile / scipy），请执行 pip install librosa pyloudnorm soundfile scipy 后重试，或跳过精修直接使用原始参考音频。',
+      });
+      return;
+    }
+    const isMediaError =
+      rawMsg.includes('Invalid data') ||
+      rawMsg.includes('does not contain any stream') ||
+      rawMsg.includes('ffmpeg') ||
+      rawMsg.includes('ffprobe');
+    res.status(isMediaError ? 400 : 500).json({
+      error: isMediaError
+        ? '音频解码或格式转换失败，请确认上传的是有效音频文件'
+        : '音质精修处理失败，请检查本地音频环境后重试',
     });
   } finally {
     if (fs.existsSync(wavInput)) {
@@ -255,11 +320,13 @@ kaikouRouter.post('/audition', async (req, res) => {
         .prepare('SELECT * FROM assets WHERE id = ? AND project_id = ?')
         .get(ref.assetId, projectId) as Record<string, unknown> | undefined;
       if (!refRow) {
-        throw new Error(`找不到参考音频：${ref.assetId}`);
+        res.status(404).json({ error: `找不到参考音频素材：${ref.assetId}` });
+        return;
       }
       const refPath = resolveStoragePath(mapAssetRow(refRow).storageKey);
       if (!fs.existsSync(refPath)) {
-        throw new Error(`参考音频文件缺失：${ref.assetId}`);
+        res.status(404).json({ error: `参考音频文件缺失：${ref.assetId}` });
+        return;
       }
 
       let cloudVoiceId: string | null = null;
@@ -273,6 +340,7 @@ kaikouRouter.post('/audition', async (req, res) => {
         });
         cloudVoiceId = cloned.voice.voiceId;
         createdTempCloudVoiceIds.push(cloned.voice.voiceId);
+        registerTempCloudVoice(cloned.voice.voiceId);
       }
 
       const lineSpecs: Array<{ path: string; pauseSec: number }> = [];
@@ -440,8 +508,9 @@ kaikouRouter.post('/audition', async (req, res) => {
       });
       return;
     }
+    console.error('[kaikou/audition] Failed:', err);
     res.status(500).json({
-      error: `kaikou 克隆试听失败：${err instanceof Error ? err.message : String(err)}`,
+      error: '克隆试听生成失败，请检查参考音频与语音引擎状态后重试',
     });
   } finally {
     try {
@@ -464,23 +533,48 @@ kaikouRouter.post('/audition/cleanup', async (req, res) => {
   }
   const deletedIds: string[] = [];
   const failedIds: string[] = [];
+  const rejectedIds: string[] = [];
   for (const vid of parsed.data.cloudVoiceIds) {
+    if (!isTrackedTempCloudVoice(vid)) {
+      rejectedIds.push(vid);
+      continue;
+    }
     try {
       await deleteBreezeCloudVoice(vid);
+      trackedTempCloudVoices.delete(vid);
       deletedIds.push(vid);
     } catch {
       failedIds.push(vid);
     }
   }
-  res.json({ deletedIds, failedIds });
+  if (parsed.data.cloudVoiceIds.length > 0 && deletedIds.length === 0 && failedIds.length === 0 && rejectedIds.length > 0) {
+    res.status(403).json({
+      code: 'FORBIDDEN_VOICE_CLEANUP',
+      error: '只能清理本次试听流程创建的临时云端音色',
+      deletedIds,
+      failedIds,
+      rejectedIds,
+    });
+    return;
+  }
+  res.json({ deletedIds, failedIds, rejectedIds });
 });
 
-// Saved Cloned Voices (persistent voice bank)
+// Saved Cloned Voices (persistent voice bank, shared across projects with current project prioritized)
 kaikouRouter.get('/voices', (req, res) => {
   const projectId = req.query.projectId ? String(req.query.projectId) : 'proj_default';
-  const rows = db
-    .prepare('SELECT * FROM saved_voices WHERE project_id = ? ORDER BY created_at DESC')
-    .all(projectId) as Record<string, unknown>[];
+  const scope = req.query.scope === 'project' ? 'project' : 'all';
+  const rows =
+    scope === 'project'
+      ? (db
+          .prepare('SELECT * FROM saved_voices WHERE project_id = ? ORDER BY created_at DESC')
+          .all(projectId) as Record<string, unknown>[])
+      : (db
+          .prepare(
+            `SELECT * FROM saved_voices
+             ORDER BY CASE WHEN project_id = ? THEN 0 ELSE 1 END, created_at DESC`,
+          )
+          .all(projectId) as Record<string, unknown>[]);
 
   const voices = rows.map((r) => {
     const refAssetRow = db
@@ -527,81 +621,120 @@ const saveVoiceSchema = z.object({
 });
 
 kaikouRouter.post('/voices', async (req, res) => {
-  const parsed = saveVoiceSchema.safeParse(req.body ?? {});
-  if (!parsed.success) {
-    res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid save voice payload' });
-    return;
-  }
+  try {
+    const parsed = saveVoiceSchema.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      res.status(400).json({ error: parsed.error.issues[0]?.message || 'Invalid save voice payload' });
+      return;
+    }
 
-  const d = parsed.data;
-  const id = `voc_${crypto.randomUUID().slice(0, 12)}`;
-  const now = new Date().toISOString();
+    const d = parsed.data;
+    const projectExists = db.prepare('SELECT id FROM projects WHERE id = ?').get(d.projectId);
+    if (!projectExists) {
+      res.status(404).json({ code: 'PROJECT_NOT_FOUND', error: `项目不存在：${d.projectId}` });
+      return;
+    }
+    const refAssetExists = db.prepare('SELECT id FROM assets WHERE id = ?').get(d.refAssetId);
+    if (!refAssetExists) {
+      res.status(404).json({ code: 'ASSET_NOT_FOUND', error: `参考音频素材不存在：${d.refAssetId}` });
+      return;
+    }
+    if (d.auditionAssetId) {
+      const auditionExists = db.prepare('SELECT id FROM assets WHERE id = ?').get(d.auditionAssetId);
+      if (!auditionExists) {
+        res.status(404).json({ code: 'ASSET_NOT_FOUND', error: `试听素材不存在：${d.auditionAssetId}` });
+        return;
+      }
+    }
+    if (d.avatarProfileId) {
+      const profileExists = db.prepare('SELECT id FROM avatar_profiles WHERE id = ?').get(d.avatarProfileId);
+      if (!profileExists) {
+        res.status(404).json({ code: 'AVATAR_PROFILE_NOT_FOUND', error: `形象档案不存在：${d.avatarProfileId}` });
+        return;
+      }
+    }
 
-  db.prepare(
-    `INSERT INTO saved_voices (
-      id, project_id, name, scene_label, ref_asset_id, ref_text,
-      audition_asset_id, avatar_profile_id, breeze_cloud_voice_id, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    id,
-    d.projectId,
-    d.name,
-    d.sceneLabel,
-    d.refAssetId,
-    d.refText,
-    d.auditionAssetId ?? null,
-    d.avatarProfileId ?? null,
-    d.breezeCloudVoiceId ?? null,
-    now,
-  );
+    const id = `voc_${crypto.randomUUID().slice(0, 12)}`;
+    const now = new Date().toISOString();
 
-  // Scheme B cleanup: rename winning cloud voice nicely & auto-delete unselected temp cloud voices
-  const discardedCloudVoiceIds: string[] = [];
-  if (d.breezeCloudVoiceId) {
-    await renameBreezeCloudVoice(d.breezeCloudVoiceId, d.name);
-  }
-  if (d.discardCloudVoiceIds && d.discardCloudVoiceIds.length > 0) {
-    for (const vid of d.discardCloudVoiceIds) {
-      if (vid && vid !== d.breezeCloudVoiceId) {
-        try {
-          await deleteBreezeCloudVoice(vid);
-          discardedCloudVoiceIds.push(vid);
-        } catch {
-          // non-fatal cleanup error
+    db.prepare(
+      `INSERT INTO saved_voices (
+        id, project_id, name, scene_label, ref_asset_id, ref_text,
+        audition_asset_id, avatar_profile_id, breeze_cloud_voice_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      id,
+      d.projectId,
+      d.name,
+      d.sceneLabel,
+      d.refAssetId,
+      d.refText,
+      d.auditionAssetId ?? null,
+      d.avatarProfileId ?? null,
+      d.breezeCloudVoiceId ?? null,
+      now,
+    );
+
+    // Scheme B cleanup: rename winning cloud voice nicely & auto-delete unselected temp cloud voices
+    const discardedCloudVoiceIds: string[] = [];
+    let cloudRenamed: boolean | undefined;
+    let cloudRenameWarning: string | undefined;
+    if (d.breezeCloudVoiceId) {
+      trackedTempCloudVoices.delete(d.breezeCloudVoiceId);
+      cloudRenamed = await renameBreezeCloudVoice(d.breezeCloudVoiceId, d.name);
+      if (!cloudRenamed) {
+        cloudRenameWarning = '本地音色已保存，但云端音色重命名失败，请在云端音色库中手动检查。';
+      }
+    }
+    if (d.discardCloudVoiceIds && d.discardCloudVoiceIds.length > 0) {
+      for (const vid of d.discardCloudVoiceIds) {
+        if (vid && vid !== d.breezeCloudVoiceId && isTrackedTempCloudVoice(vid)) {
+          try {
+            await deleteBreezeCloudVoice(vid);
+            trackedTempCloudVoices.delete(vid);
+            discardedCloudVoiceIds.push(vid);
+          } catch {
+            // non-fatal cleanup error
+          }
         }
       }
     }
-  }
 
-  let updatedProfile = null;
-  if (d.avatarProfileId) {
-    try {
-      const upd = await updateAvatarProfile(d.avatarProfileId, {
-        voiceAssetId: d.refAssetId,
-        voiceRefText: d.refText,
-      });
-      updatedProfile = upd.profile;
-    } catch {
-      // non-fatal if profile binding fails
+    let updatedProfile = null;
+    if (d.avatarProfileId) {
+      try {
+        const upd = await updateAvatarProfile(d.avatarProfileId, {
+          voiceAssetId: d.refAssetId,
+          voiceRefText: d.refText,
+        });
+        updatedProfile = upd.profile;
+      } catch {
+        // non-fatal if profile binding fails
+      }
     }
-  }
 
-  res.status(201).json({
-    voice: {
-      id,
-      projectId: d.projectId,
-      name: d.name,
-      sceneLabel: d.sceneLabel,
-      refAssetId: d.refAssetId,
-      refText: d.refText,
-      auditionAssetId: d.auditionAssetId ?? null,
-      avatarProfileId: d.avatarProfileId ?? null,
-      breezeCloudVoiceId: d.breezeCloudVoiceId ?? null,
-      createdAt: now,
-    },
-    updatedProfile,
-    discardedCloudVoiceIds,
-  });
+    res.status(201).json({
+      voice: {
+        id,
+        projectId: d.projectId,
+        name: d.name,
+        sceneLabel: d.sceneLabel,
+        refAssetId: d.refAssetId,
+        refText: d.refText,
+        auditionAssetId: d.auditionAssetId ?? null,
+        avatarProfileId: d.avatarProfileId ?? null,
+        breezeCloudVoiceId: d.breezeCloudVoiceId ?? null,
+        createdAt: now,
+      },
+      updatedProfile,
+      discardedCloudVoiceIds,
+      ...(cloudRenamed !== undefined ? { cloudRenamed } : {}),
+      ...(cloudRenameWarning ? { cloudRenameWarning } : {}),
+    });
+  } catch (err) {
+    console.error('[kaikou/voices] Save failed:', err);
+    res.status(500).json({ error: '保存音色失败，请稍后重试' });
+  }
 });
 
 kaikouRouter.post('/voices/:voiceId/sync-cloud', async (req, res) => {

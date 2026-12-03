@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useDrawerFocusTrap } from '../hooks/useDrawerFocusTrap.js';
 import type {
   HeyGenAuthStatus,
   HeyGenAvatarModel,
@@ -151,6 +152,7 @@ export const HeyGenDrawer: React.FC<HeyGenDrawerProps> = ({
     };
   }, [open, onClose]);
 
+  const drawerRef = useDrawerFocusTrap(open);
   if (!open) return null;
 
   const isInitialLoading = !status && !drawerError;
@@ -246,6 +248,8 @@ export const HeyGenDrawer: React.FC<HeyGenDrawerProps> = ({
 
   return (
     <div
+      ref={drawerRef}
+      tabIndex={-1}
       className="agent-drawer-backdrop heygen-drawer-backdrop"
       data-testid="heygen-drawer-backdrop"
       data-drawer="heygen"
@@ -257,7 +261,7 @@ export const HeyGenDrawer: React.FC<HeyGenDrawerProps> = ({
       {isInitialLoading ? (
         <div
           className="agent-drawer heygen-drawer"
-          data-testid="heygen-drawer"
+          data-testid="heygen-drawer-loading"
           onClick={(e) => e.stopPropagation()}
         >
           <div className="heygen-drawer-accent-bar" aria-hidden="true" />

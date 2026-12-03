@@ -59,7 +59,7 @@ export const HEYGEN_USAGE_SPEC: HeyGenUsageSpec = {
   apiKeySettingsUrl: 'https://app.heygen.com/developers/api',
   clipDurationRangeSec: { min: 2, max: 60 },
   billingRule:
-    '按整秒向上取整计费（Math.ceil(durationSec)）；单段音频支持 2–60 秒；Avatar 6 Turbo 1080p 为 10 积分/秒（$0.05/秒）、2K 为 18 积分/秒（$0.09/秒）；Avatar 6 标准版 1080p 为 20 积分/秒（$0.10/秒）、2K 为 29 积分/秒（$0.145/秒）。',
+    '按整秒向上取整进行上限估算（Math.ceil(durationSec)，实际扣费以 HeyGen 账户结算规则与折扣为准）；单段音频支持 2–60 秒；Avatar 6 Turbo 1080p 约 10 积分/秒（$0.05/秒）、2K 约 18 积分/秒（$0.09/秒）；Avatar 6 标准版 1080p 约 20 积分/秒（$0.10/秒）、2K 约 29 积分/秒（$0.145/秒）。',
   shortClipToleranceNote:
     'HeyGen 返回的短视频成片时长可能存在约 0.1 秒的编码偏差；工作台时间线校验允许最多 3 帧（约 0.1s@30fps）尾帧微差并自动定格补齐。',
   models: [
@@ -143,7 +143,7 @@ export function validateHeyGenBaseUrl(rawUrl: string): string {
   return res.normalized;
 }
 
-function getEffectiveHeyGenConfig(): EffectiveHeyGenConfig {
+export function getEffectiveHeyGenConfig(): EffectiveHeyGenConfig {
   const row = db
     .prepare('SELECT * FROM provider_configs WHERE provider = ?')
     .get(HEYGEN_PROVIDER_KEY) as ProviderConfigRow | undefined;
@@ -1527,7 +1527,7 @@ async function runHeyGenDirectAvatarClip(
         );
       }
 
-      if (!videoResp.ok) {
+      if (!videoResp.ok || !videoResp.body) {
         throw new HeyGenApiError(
           502,
           'heygen_video_download_failed',
@@ -1536,9 +1536,58 @@ async function runHeyGenDirectAvatarClip(
         );
       }
 
-      const buf = Buffer.from(await videoResp.arrayBuffer());
+      const maxVideoBytes = Math.max(
+        10 * 1024 * 1024,
+        Number(process.env.MAX_PROVIDER_VIDEO_BYTES || 250 * 1024 * 1024),
+      );
+      const declaredSize = Number(videoResp.headers.get('content-length'));
+      if (Number.isFinite(declaredSize) && declaredSize > maxVideoBytes) {
+        throw new HeyGenApiError(
+          502,
+          'heygen_video_too_large',
+          `HeyGen video exceeds maximum allowed size (${declaredSize} bytes)`,
+          { requestId },
+        );
+      }
+
       fs.mkdirSync(path.dirname(params.outputPath), { recursive: true });
-      fs.writeFileSync(params.outputPath, buf);
+      const reader = videoResp.body.getReader();
+      const ws = fs.createWriteStream(params.outputPath);
+      let downloaded = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            downloaded += value.byteLength;
+            if (downloaded > maxVideoBytes) {
+              ws.destroy();
+              if (fs.existsSync(params.outputPath)) fs.rmSync(params.outputPath, { force: true });
+              throw new HeyGenApiError(
+                502,
+                'heygen_video_too_large',
+                'HeyGen video download exceeded maximum allowed size',
+                { requestId },
+              );
+            }
+            ws.write(Buffer.from(value));
+          }
+        }
+        await new Promise<void>((resolve, reject) => {
+          ws.end(() => resolve());
+          ws.on('error', reject);
+        });
+      } catch (dlErr) {
+        ws.destroy();
+        if (fs.existsSync(params.outputPath)) fs.rmSync(params.outputPath, { force: true });
+        if (dlErr instanceof HeyGenApiError) throw dlErr;
+        throw new HeyGenApiError(
+          502,
+          'heygen_video_download_failed',
+          `Failed to write HeyGen video ${videoId}`,
+          { requestId },
+        );
+      }
 
       db.prepare(
         `UPDATE provider_jobs
@@ -1672,5 +1721,80 @@ export async function syncAvatarProfileToHeyGen(params: {
     heygenAssetId: assetId,
     heygenAvatarId: avatarId,
     note,
+  };
+}
+
+export interface HeyGenAvatarListItem {
+  id: string;
+  name: string;
+  type: string;
+  previewImageUrl: string | null;
+  previewVideoUrl: string | null;
+  gender: string | null;
+}
+
+export async function listHeyGenAvatars(): Promise<{
+  avatars: HeyGenAvatarListItem[];
+  total: number;
+}> {
+  const eff = getEffectiveHeyGenConfig();
+  if (!eff.apiKey) {
+    throw new HeyGenApiError(
+      400,
+      'unconfigured',
+      '尚未配置 HeyGen API Key，无法列出云端形象。',
+    );
+  }
+  const resp = await fetch(`${eff.baseUrl}/v3/avatars`, {
+    method: 'GET',
+    headers: {
+      'X-Api-Key': eff.apiKey,
+      Accept: 'application/json',
+    },
+    signal: AbortSignal.timeout(Math.min(15_000, config.heygenTimeoutMs)),
+  });
+  const requestId = resp.headers.get('x-request-id') || undefined;
+  if (!resp.ok) {
+    throw new HeyGenApiError(
+      resp.status >= 400 && resp.status < 600 ? resp.status : 502,
+      resp.status === 401 ? 'unauthorized' : `http_${resp.status}`,
+      resp.status === 401
+        ? 'HeyGen API Key 无效或已过期，请检查配置。'
+        : `拉取 HeyGen 形象列表失败（HTTP ${resp.status}）`,
+      { requestId },
+    );
+  }
+  const json = (await resp.json().catch(() => null)) as {
+    data?: unknown;
+    avatars?: unknown;
+  } | null;
+  const rawList: unknown[] = Array.isArray(json?.data)
+    ? json.data
+    : Array.isArray((json?.data as { avatars?: unknown } | undefined)?.avatars)
+      ? ((json?.data as { avatars: unknown[] }).avatars)
+      : Array.isArray(json?.avatars)
+        ? json.avatars
+        : [];
+  const avatars: HeyGenAvatarListItem[] = rawList
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item) => ({
+      id: String(item.avatar_id || item.id || ''),
+      name: String(item.avatar_name || item.name || item.avatar_id || item.id || '未命名形象'),
+      type: String(item.type || item.avatar_type || 'avatar'),
+      previewImageUrl:
+        typeof item.preview_image_url === 'string'
+          ? item.preview_image_url
+          : typeof item.image_url === 'string'
+            ? item.image_url
+            : null,
+      previewVideoUrl:
+        typeof item.preview_video_url === 'string' ? item.preview_video_url : null,
+      gender: typeof item.gender === 'string' ? item.gender : null,
+    }))
+    .filter((a) => Boolean(a.id));
+
+  return {
+    avatars,
+    total: avatars.length,
   };
 }

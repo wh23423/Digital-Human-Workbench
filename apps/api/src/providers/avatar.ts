@@ -91,6 +91,7 @@ async function tryFalHeyGenAvatar(params: {
     const audioBase64 = fs.readFileSync(params.slicePath).toString('base64');
     const audioDataUrl = `data:audio/wav;base64,${audioBase64}`;
 
+    const falTimeoutMs = Math.max(10_000, Number(process.env.FAL_TIMEOUT_MS || 45_000));
     const submitResp = await fetch(
       'https://queue.fal.run/fal-ai/heygen/avatar-6/turbo/image-to-video',
       {
@@ -104,6 +105,7 @@ async function tryFalHeyGenAvatar(params: {
           audio_url: audioDataUrl,
           resolution: '1080p',
         }),
+        signal: AbortSignal.timeout(falTimeoutMs),
       },
     );
     if (!submitResp.ok) {
@@ -126,16 +128,37 @@ async function tryFalHeyGenAvatar(params: {
       };
     }
 
+    let consecutivePollErrors = 0;
     for (let i = 0; i < 90; i++) {
       await new Promise((r) => setTimeout(r, 3000));
       const stResp = await fetch(queued.status_url, {
         headers: { Authorization: `Key ${config.falKey}` },
+        signal: AbortSignal.timeout(falTimeoutMs),
       });
-      if (!stResp.ok) continue;
+      if (!stResp.ok) {
+        consecutivePollErrors += 1;
+        if (stResp.status >= 400 && stResp.status < 500 && stResp.status !== 429) {
+          return {
+            ok: false,
+            providerJobId: requestId,
+            error: `fal-heygen status poll failed with HTTP ${stResp.status}`,
+          };
+        }
+        if (consecutivePollErrors >= 5) {
+          return {
+            ok: false,
+            providerJobId: requestId,
+            error: `fal-heygen status poll failed ${consecutivePollErrors} times consecutively (last HTTP ${stResp.status})`,
+          };
+        }
+        continue;
+      }
+      consecutivePollErrors = 0;
       const st = (await stResp.json()) as { status?: string };
       if (st.status === 'COMPLETED') {
         const resResp = await fetch(queued.response_url, {
           headers: { Authorization: `Key ${config.falKey}` },
+          signal: AbortSignal.timeout(falTimeoutMs),
         });
         if (!resResp.ok) {
           return {
@@ -473,7 +496,25 @@ export async function getOrCreateAvatarClip(
           continue;
         }
 
-        const probe = await probeMedia(outputPath);
+        let probe: Awaited<ReturnType<typeof probeMedia>>;
+        try {
+          probe = await probeMedia(outputPath);
+        } catch (probeErr) {
+          console.error('[avatar] Downloaded video probe failed:', probeErr);
+          if (fs.existsSync(outputPath)) {
+            try {
+              fs.rmSync(outputPath, { force: true });
+            } catch {
+              // ignore
+            }
+          }
+          throw new AvatarProviderError(
+            502,
+            'invalid_avatar_video',
+            '上游返回的数字人视频文件无效或已损坏，请重试生成',
+            candidate,
+          );
+        }
         const now = new Date().toISOString();
 
         db.prepare(

@@ -24,7 +24,7 @@ async function generateFixtures() {
   const music = path.join(inputDir, 'music.wav');
 
   await execFileAsync('ffmpeg', [
-    '-y', '-f', 'lavfi', '-i', 'color=c=#1e3a8a:s=1080x1920:d=1', '-frames:v', '1', portrait,
+    '-y', '-f', 'lavfi', '-i', 'color=c=#1e3a8a:s=1080x1920:d=1', '-frames:v', '1', '-update', '1', portrait,
   ]);
   await execFileAsync('ffmpeg', [
     '-y', '-f', 'lavfi', '-i', 'testsrc2=size=1080x1920:rate=30:duration=12',

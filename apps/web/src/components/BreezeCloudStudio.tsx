@@ -789,7 +789,9 @@ export const BreezeCloudStudio: React.FC<BreezeCloudStudioProps> = ({
               云端音色设计（两步式：先生成预览 → 保存为云端音色）
             </span>
             <span className="muted">
-              保存后占用 1 个云端槽位（当前上限 {cloudStatus?.entitlements?.savedVoiceLimit ?? '-'} 个）
+              {typeof cloudStatus?.entitlements?.savedVoiceLimit === 'number'
+                ? `保存后占用 1 个云端槽位（当前上限 ${cloudStatus.entitlements.savedVoiceLimit} 个）`
+                : '保存后占用 1 个云端音色槽位（配置 API Key 后显示账号上限）'}
             </span>
           </div>
 
