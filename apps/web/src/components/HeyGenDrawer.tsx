@@ -192,6 +192,10 @@ export const HeyGenDrawer: React.FC<HeyGenDrawerProps> = ({
         defaultResolution,
         verify: true,
       });
+      if (res.preservedExistingKey) {
+        setDrawerNotice('新 Key 校验失败，已保留原有 Key');
+        return;
+      }
       setApiKeyInput('');
       setBaseUrlInput(res.status.config.baseUrl || 'https://api.heygen.com');
       onStatusUpdated(res.status);
@@ -523,7 +527,7 @@ export const HeyGenDrawer: React.FC<HeyGenDrawerProps> = ({
                 disabled={Boolean(submitting)}
                 onClick={handleSaveAndVerify}
               >
-                {submitting === 'save' ? '保存验证中...' : '保存并验证'}
+                {submitting === 'save' ? '保存校验中...' : '保存并校验'}
               </button>
               <button
                 type="button"
@@ -532,7 +536,7 @@ export const HeyGenDrawer: React.FC<HeyGenDrawerProps> = ({
                 disabled={Boolean(submitting)}
                 onClick={handleVerifyOnly}
               >
-                {submitting === 'verify' ? '校验中...' : '仅校验'}
+                {submitting === 'verify' ? '校验中...' : '只校验'}
               </button>
               <button
                 type="button"

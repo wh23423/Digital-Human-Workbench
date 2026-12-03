@@ -15,11 +15,21 @@ import {
   type JobRecord,
   type Timeline,
   type TimelineCaption,
+  assetKindMatchesMedia,
+  canonicalMimeForFamily,
+  declaredMimeMatchesKind,
+  describeAvatarOutcome,
+  heygenClipDurationSec,
+  heygenDurationBlocker,
+  kindMismatchMessage,
+  mapClipProgressToOverall,
+  tickProgressWithinStage,
+  userFacingProviderMessage,
   validateTimelineWithAssets,
 } from '@dh/shared';
 import { config } from '../config.js';
 import { db } from '../db.js';
-import { FFMPEG_BIN, probeMedia } from '../media.js';
+import { FFMPEG_BIN, isMissingMediaToolError, probeMedia } from '../media.js';
 import { getSystemMetrics, subscribeSystemMetrics } from '../metrics.js';
 import {
   type EnvRepairAction,
@@ -28,7 +38,9 @@ import {
 } from '../env-doctor.js';
 import { generateDraftTimeline } from '../providers/agent.js';
 import {
+  ensureAssetInProject,
   findAvatarProfileByPrimaryAsset,
+  getAvatarProfile,
   getDefaultAvatarProfile,
   updateAvatarProfileHeyGenAssetId,
 } from '../providers/avatar-profiles.js';
@@ -38,6 +50,7 @@ import {
 } from '../providers/avatar.js';
 import {
   getEffectiveHeyGenConfig,
+  hasEffectiveHeyGenKey,
   HEYGEN_USAGE_SPEC,
   HeyGenApiError,
 } from '../providers/heygen.js';
@@ -56,7 +69,12 @@ import {
   unloadBreezeVram,
 } from '../providers/breeze-manager.js';
 import { buildCaptionsFromText, generateNarrationAudio } from '../providers/tts.js';
-import { createDownloadUrl, createUploadUrl, resolveStoragePath } from '../storage.js';
+import {
+  createDownloadUrl,
+  createUploadUrl,
+  removeStorageObjectIfUnreferenced,
+  resolveStoragePath,
+} from '../storage.js';
 
 export function mapAssetRow(row: Record<string, unknown>): AssetRecord {
   return {
@@ -111,6 +129,45 @@ export function mapJobRow(row: Record<string, unknown>): JobRecord {
     createdAt: String(row.created_at),
     updatedAt: String(row.updated_at),
   };
+}
+
+export function expireStalePendingAssets(projectId?: string): number {
+  const timeoutMs = Number(process.env.PENDING_ASSET_TIMEOUT_MS || 15 * 60 * 1000);
+  const safeMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 15 * 60 * 1000;
+  const cutoff = new Date(Date.now() - safeMs).toISOString();
+  const info = projectId
+    ? db
+        .prepare(
+          `UPDATE assets SET status = 'failed'
+           WHERE status = 'pending' AND project_id = ? AND created_at < ?`,
+        )
+        .run(projectId, cutoff)
+    : db
+        .prepare(
+          `UPDATE assets SET status = 'failed'
+           WHERE status = 'pending' AND created_at < ?`,
+        )
+        .run(cutoff);
+  return Number(info.changes || 0);
+}
+
+function projectExists(projectId: string): boolean {
+  return Boolean(db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId));
+}
+
+function rejectMissingProject(res: express.Response, projectId: string): boolean {
+  if (projectExists(projectId)) return false;
+  res.status(404).json({ code: 'PROJECT_NOT_FOUND', error: '项目不存在' });
+  return true;
+}
+
+function firstReadyAsset(
+  assetsById: Map<string, AssetRecord>,
+  predicate: (asset: AssetRecord) => boolean,
+): AssetRecord | undefined {
+  return Array.from(assetsById.values()).find(
+    (asset) => asset.status === 'ready' && predicate(asset),
+  );
 }
 
 export function getProjectAssetsMap(projectId: string): Map<string, AssetRecord> {
@@ -186,7 +243,8 @@ export function insertDraftRevision(params: {
       db.exec('ROLLBACK');
       throw new WorkbenchRouteError(
         409,
-        `Draft conflict: base revision ${params.expectedBaseRevision} is outdated (latest is ${maxRevRow.maxRev})`,
+        `草稿版本冲突：你基于的版本 ${params.expectedBaseRevision} 已过期（最新版本为 ${maxRevRow.maxRev}）。请重新加载最新草稿，或选择覆盖保存。`,
+        { latestRevision: maxRevRow.maxRev },
       );
     }
 
@@ -415,7 +473,7 @@ interface AvatarClipsProgressState {
   billedSeconds: number;
   channel?: string;
   logs: string[];
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'degraded';
   startedAt: number;
   updatedAt: number;
 }
@@ -428,7 +486,7 @@ function updateAvatarClipsProgress(
     stage: string;
     progress: number;
     detail: string;
-    status?: 'running' | 'completed' | 'failed';
+    status?: 'running' | 'completed' | 'failed' | 'degraded';
   },
 ): void {
   if (!requestId) return;
@@ -440,7 +498,7 @@ function updateAvatarClipsProgress(
     logs.push(patch.detail);
     if (logs.length > 20) logs.shift();
   }
-  const nextStatus = patch.status ?? 'running';
+  const nextStatus = patch.status ?? prev?.status ?? 'running';
   avatarClipsProgressMap.set(requestId, {
     requestId,
     stage: patch.stage,
@@ -674,6 +732,8 @@ workbenchRouter.post('/projects', (req, res) => {
 });
 
 workbenchRouter.get('/video-projects/:projectId/assets', (req, res) => {
+  if (rejectMissingProject(res, req.params.projectId)) return;
+  expireStalePendingAssets(req.params.projectId);
   const rows = db
     .prepare('SELECT * FROM assets WHERE project_id = ? ORDER BY created_at DESC')
     .all(req.params.projectId) as Record<string, unknown>[];
@@ -708,6 +768,13 @@ workbenchRouter.post('/video-projects/:projectId/assets', (req, res) => {
   const kind = parsedAsset.data.kind as AssetKind;
   const name = parsedAsset.data.name;
   const mimeType = parsedAsset.data.mimeType;
+  if (!declaredMimeMatchesKind(kind, mimeType)) {
+    res.status(400).json({
+      code: 'ASSET_KIND_MISMATCH',
+      error: `所选上传类型与文件类型不一致（${mimeType}）。请把类型改成和文件相符后再上传。`,
+    });
+    return;
+  }
   const rawExt = path.extname(name).toLowerCase();
   const ext = ALLOWED_ASSET_EXTS.has(rawExt) ? rawExt : '.bin';
   const assetId = `ast_${crypto.randomUUID().slice(0, 12)}`;
@@ -780,22 +847,38 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
 
   const allDrafts = db
     .prepare(
-      `SELECT id, revision, narration_asset_id, timeline_json
+      `SELECT id, project_id, revision, narration_asset_id, timeline_json
        FROM drafts
-       WHERE project_id = ?
        ORDER BY revision DESC`,
     )
-    .all(projectId) as Array<{
+    .all() as Array<{
     id: string;
+    project_id: string;
     revision: number;
     narration_asset_id: string | null;
     timeline_json: string;
   }>;
   for (const draftRow of allDrafts) {
-    if (
-      draftRow.narration_asset_id === assetId ||
-      draftRow.timeline_json.includes(`"${assetId}"`)
-    ) {
+    let referenced = draftRow.narration_asset_id === assetId;
+    if (!referenced) {
+      try {
+        const timeline = JSON.parse(draftRow.timeline_json) as {
+          narration?: { assetId?: string };
+          music?: { assetId?: string };
+          clips?: Array<{ assetId?: string }>;
+        };
+        const ids = new Set<string>();
+        if (timeline.narration?.assetId) ids.add(timeline.narration.assetId);
+        if (timeline.music?.assetId) ids.add(timeline.music.assetId);
+        for (const clip of timeline.clips || []) {
+          if (clip.assetId) ids.add(clip.assetId);
+        }
+        referenced = ids.has(assetId);
+      } catch {
+        referenced = draftRow.timeline_json.includes(assetId);
+      }
+    }
+    if (referenced) {
       references.push({
         type: 'draft',
         id: draftRow.id,
@@ -803,6 +886,17 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
       });
       break;
     }
+  }
+
+  const clipCache = db
+    .prepare('SELECT cache_key FROM avatar_clip_cache WHERE asset_id = ? LIMIT 1')
+    .get(assetId) as { cache_key: string } | undefined;
+  if (clipCache) {
+    references.push({
+      type: 'avatar_clip',
+      id: clipCache.cache_key,
+      name: '已生成的数字人片段',
+    });
   }
 
   const activeJobs = db
@@ -824,6 +918,7 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
       saved_voice: '已保存音色',
       draft: '当前草稿时间轴',
       job: '进行中渲染任务',
+      avatar_clip: '数字人片段缓存',
     };
     res.status(409).json({
       code: 'ASSET_IN_USE',
@@ -836,15 +931,7 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
   const asset = mapAssetRow(row);
   db.prepare('DELETE FROM avatar_clip_cache WHERE asset_id = ?').run(assetId);
   db.prepare('DELETE FROM assets WHERE id = ? AND project_id = ?').run(assetId, projectId);
-
-  try {
-    const absPath = resolveStoragePath(asset.storageKey);
-    if (fs.existsSync(absPath)) {
-      fs.rmSync(absPath, { force: true });
-    }
-  } catch {
-    // non-fatal disk cleanup
-  }
+  removeStorageObjectIfUnreferenced(asset.storageKey);
 
   res.json({ deleted: true, assetId });
 });
@@ -868,12 +955,36 @@ workbenchRouter.post('/video-projects/:projectId/assets/:assetId/complete', asyn
 
   try {
     const probe = await probeMedia(absPath);
+    const detectedMime = canonicalMimeForFamily(probe.mediaFamily, asset.mimeType);
+    if (!assetKindMatchesMedia(asset.kind, probe.mediaFamily)) {
+      db.prepare(
+        `UPDATE assets SET
+          mime_type = ?, sha256 = ?, size_bytes = ?, width = ?, height = ?,
+          duration_ms = ?, fps = ?, status = 'failed'
+         WHERE id = ?`,
+      ).run(
+        detectedMime,
+        probe.sha256,
+        probe.sizeBytes,
+        probe.width,
+        probe.height,
+        probe.durationMs,
+        probe.fps,
+        assetId,
+      );
+      res.status(400).json({
+        code: 'ASSET_KIND_MISMATCH',
+        error: kindMismatchMessage(asset.kind, probe.mediaFamily),
+      });
+      return;
+    }
     db.prepare(
       `UPDATE assets SET
-        sha256 = ?, size_bytes = ?, width = ?, height = ?,
+        mime_type = ?, sha256 = ?, size_bytes = ?, width = ?, height = ?,
         duration_ms = ?, fps = ?, status = 'ready'
        WHERE id = ?`,
     ).run(
+      detectedMime,
       probe.sha256,
       probe.sizeBytes,
       probe.width,
@@ -894,17 +1005,62 @@ workbenchRouter.post('/video-projects/:projectId/assets/:assetId/complete', asyn
     });
   } catch (err) {
     console.error('[workbench/assets/complete] Media probe failed:', err);
-    db.prepare("UPDATE assets SET status = 'failed' WHERE id = ?").run(assetId);
-    try {
-      if (fs.existsSync(absPath)) fs.rmSync(absPath, { force: true });
-    } catch {
-      // ignore cleanup error
+    if (isMissingMediaToolError(err)) {
+      db.prepare("UPDATE assets SET status = 'pending' WHERE id = ?").run(assetId);
+      res.status(503).json({
+        code: 'FFMPEG_MISSING',
+        error:
+          '服务器未安装 FFmpeg/FFprobe，素材已保留为待处理，安装后可重新完成入库。请打开「环境体检」安装修复。',
+      });
+      return;
     }
+    db.prepare("UPDATE assets SET status = 'failed' WHERE id = ?").run(assetId);
+    removeStorageObjectIfUnreferenced(asset.storageKey, assetId);
     res.status(400).json({
       code: 'MEDIA_PROBE_FAILED',
       error: '媒体文件解析失败，请确认文件完整且格式受支持',
     });
   }
+});
+
+workbenchRouter.post('/video-projects/:projectId/assets/:assetId/upload-url', (req, res) => {
+  if (rejectMissingProject(res, req.params.projectId)) return;
+  const row = db
+    .prepare('SELECT * FROM assets WHERE id = ? AND project_id = ?')
+    .get(req.params.assetId, req.params.projectId) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({ error: '找不到素材' });
+    return;
+  }
+  const asset = mapAssetRow(row);
+  if (asset.status === 'ready') {
+    res.status(409).json({ error: '素材已入库，不能重新申请上传地址' });
+    return;
+  }
+  db.prepare(`UPDATE assets SET status = 'pending' WHERE id = ?`).run(asset.id);
+  res.json({
+    assetId: asset.id,
+    storageKey: asset.storageKey,
+    uploadUrl: createUploadUrl(asset.storageKey, 900),
+  });
+});
+
+workbenchRouter.post('/video-projects/:projectId/assets/:assetId/fail', (req, res) => {
+  if (rejectMissingProject(res, req.params.projectId)) return;
+  const row = db
+    .prepare('SELECT * FROM assets WHERE id = ? AND project_id = ?')
+    .get(req.params.assetId, req.params.projectId) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({ error: '找不到素材' });
+    return;
+  }
+  const asset = mapAssetRow(row);
+  if (asset.status === 'ready') {
+    res.status(409).json({ error: '已入库素材不能标记为失败，如需移除请删除' });
+    return;
+  }
+  db.prepare(`UPDATE assets SET status = 'failed' WHERE id = ?`).run(asset.id);
+  res.json({ assetId: asset.id, status: 'failed' });
 });
 
 workbenchRouter.post('/video-projects/:projectId/narrations', async (req, res) => {
@@ -929,6 +1085,19 @@ workbenchRouter.post('/video-projects/:projectId/narrations', async (req, res) =
   const withTimestamps =
     typeof req.body?.withTimestamps === 'boolean' ? req.body.withTimestamps : undefined;
   const audioAssetId = req.body?.audioAssetId ? String(req.body.audioAssetId) : undefined;
+  const allowedEngines = new Set(['breeze-local', 'breeze-api', 'edge-tts', 'windows-sapi']);
+  if (
+    req.body?.engine !== undefined &&
+    req.body?.engine !== null &&
+    String(req.body.engine).trim() !== '' &&
+    !allowedEngines.has(String(req.body.engine))
+  ) {
+    res.status(400).json({
+      code: 'INVALID_ENGINE',
+      error: '不支持的语音引擎。可选值：breeze-local、breeze-api、edge-tts、windows-sapi',
+    });
+    return;
+  }
   const engine = req.body?.engine as
     | 'breeze-local'
     | 'breeze-api'
@@ -1147,7 +1316,9 @@ workbenchRouter.post('/video-projects/:projectId/narrations', async (req, res) =
 
 workbenchRouter.post('/video-projects/:projectId/drafts', async (req, res) => {
   const { projectId } = req.params;
-  const assetsById = getProjectAssetsMap(projectId);
+  if (rejectMissingProject(res, projectId)) return;
+  expireStalePendingAssets(projectId);
+  let assetsById = getProjectAssetsMap(projectId);
 
   let narrationAssetId = req.body?.narrationAssetId
     ? String(req.body.narrationAssetId)
@@ -1170,28 +1341,51 @@ workbenchRouter.post('/video-projects/:projectId/drafts', async (req, res) => {
     }
   }
 
-  const narrationAsset = narrationAssetId
-    ? assetsById.get(narrationAssetId)
-    : Array.from(assetsById.values()).find(
-        (a) => a.kind === 'narration' || a.kind === 'audio',
-      );
-  if (!narrationAsset || narrationAsset.status !== 'ready') {
-    res.status(400).json({ error: 'No ready narration asset available' });
+  const narrationCandidate = narrationAssetId ? assetsById.get(narrationAssetId) : undefined;
+  const narrationAsset =
+    narrationCandidate && narrationCandidate.status === 'ready'
+      ? narrationCandidate
+      : firstReadyAsset(
+          assetsById,
+          (a) => a.kind === 'narration' || a.kind === 'audio',
+        );
+  if (!narrationAsset) {
+    res.status(400).json({ error: '没有就绪的口播或音频素材' });
     return;
   }
 
-  const defaultProfile = getDefaultAvatarProfile(projectId);
-  const portraitAssetId = req.body?.portraitAssetId
+  const requestedProfileId = req.body?.avatarProfileId
+    ? String(req.body.avatarProfileId)
+    : undefined;
+  const selectedProfile = requestedProfileId
+    ? getAvatarProfile(requestedProfileId)
+    : getDefaultAvatarProfile(projectId);
+  const explicitPortraitId = req.body?.portraitAssetId
     ? String(req.body.portraitAssetId)
-    : defaultProfile?.primaryImageAssetId;
-  const portraitAsset = portraitAssetId
-    ? assetsById.get(portraitAssetId)
-    : Array.from(assetsById.values()).find(
-        (a) => a.kind === 'portrait' || a.kind === 'avatar',
-      ) || Array.from(assetsById.values()).find((a) => a.kind === 'image');
+    : undefined;
+  let portraitAssetId = explicitPortraitId || selectedProfile?.primaryImageAssetId;
+  let portraitAsset = portraitAssetId ? assetsById.get(portraitAssetId) : undefined;
+  if (!portraitAsset || portraitAsset.status !== 'ready') {
+    const importId = selectedProfile?.primaryImageAssetId || explicitPortraitId;
+    if (importId) {
+      try {
+        const localId = ensureAssetInProject(projectId, importId);
+        assetsById = getProjectAssetsMap(projectId);
+        portraitAsset = assetsById.get(localId);
+        portraitAssetId = localId;
+      } catch {
+        portraitAsset = undefined;
+      }
+    }
+  }
+  if (!portraitAsset || portraitAsset.status !== 'ready') {
+    portraitAsset =
+      firstReadyAsset(assetsById, (a) => a.kind === 'portrait' || a.kind === 'avatar') ||
+      firstReadyAsset(assetsById, (a) => a.kind === 'image');
+  }
 
   if (!portraitAsset || portraitAsset.status !== 'ready') {
-    res.status(400).json({ error: 'No ready portrait/avatar asset available' });
+    res.status(400).json({ error: '没有就绪的形象或人像素材' });
     return;
   }
 
@@ -1279,6 +1473,7 @@ workbenchRouter.post('/video-projects/:projectId/drafts', async (req, res) => {
 });
 
 workbenchRouter.get('/video-projects/:projectId/drafts', (req, res) => {
+  if (rejectMissingProject(res, req.params.projectId)) return;
   const rows = db
     .prepare('SELECT * FROM drafts WHERE project_id = ? ORDER BY revision DESC')
     .all(req.params.projectId) as Record<string, unknown>[];
@@ -1287,6 +1482,7 @@ workbenchRouter.get('/video-projects/:projectId/drafts', (req, res) => {
 
 workbenchRouter.get('/video-projects/:projectId/drafts/latest', (req, res) => {
   const { projectId } = req.params;
+  if (rejectMissingProject(res, projectId)) return;
   const row = db
     .prepare(
       'SELECT * FROM drafts WHERE project_id = ? ORDER BY revision DESC LIMIT 1',
@@ -1310,6 +1506,7 @@ workbenchRouter.get('/video-projects/:projectId/drafts/latest', (req, res) => {
 
 workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
   const { projectId } = req.params;
+  if (rejectMissingProject(res, projectId)) return;
   const renderRows = db
     .prepare(
       `SELECT * FROM jobs
@@ -1333,7 +1530,7 @@ workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
         draftRevision: row.draft_revision != null ? Number(row.draft_revision) : null,
         outputKey,
         downloadUrl: createDownloadUrl(outputKey, 3600),
-        localPath,
+        localPath: outputKey,
         exists,
         sizeBytes,
         createdAt: String(row.created_at),
@@ -1357,7 +1554,7 @@ workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
       name: asset.name,
       mimeType: asset.mimeType,
       previewUrl: createDownloadUrl(asset.storageKey, 3600),
-      localPath,
+      localPath: asset.storageKey,
       exists: fs.existsSync(localPath),
       width: asset.width ?? null,
       height: asset.height ?? null,
@@ -1367,43 +1564,67 @@ workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
     };
   });
 
-  const rendersDir = path.join(config.storageDir, 'projects', projectId, 'renders');
-  const avatarsDir = path.join(config.storageDir, 'projects', projectId, 'avatars');
   res.json({
     renders,
     avatarClips,
     storageDirs: {
-      rendersDir,
-      avatarsDir,
-      storageRoot: config.storageDir,
+      rendersDir: `projects/${projectId}/renders`,
+      avatarsDir: `projects/${projectId}/avatars`,
     },
   });
 });
 
+const PROJECT_FOLDER_TARGETS = new Set(['renders', 'avatars', 'assets']);
+
+function resolveProjectFolder(
+  projectId: string,
+  target: string,
+):
+  | { ok: true; relativePath: string; absolutePath: string }
+  | { ok: false; status: number; code: string; error: string } {
+  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+    return { ok: false, status: 400, code: 'INVALID_PROJECT_ID', error: '项目编号格式不正确' };
+  }
+  const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId);
+  if (!project) {
+    return { ok: false, status: 404, code: 'PROJECT_NOT_FOUND', error: '找不到这个项目' };
+  }
+  if (!PROJECT_FOLDER_TARGETS.has(target)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'FOLDER_NOT_IN_PROJECT',
+      error: '该目录不属于当前项目',
+    };
+  }
+  const relativePath = `projects/${projectId}/${target}`;
+  const storageRoot = path.resolve(config.storageDir);
+  const absolutePath = path.resolve(storageRoot, relativePath);
+  if (absolutePath !== storageRoot && !absolutePath.startsWith(storageRoot + path.sep)) {
+    return { ok: false, status: 400, code: 'INVALID_TARGET', error: '目标目录不合法' };
+  }
+  return { ok: true, relativePath, absolutePath };
+}
+
 workbenchRouter.post('/workbench/open-folder', async (req, res) => {
   const target = String(req.body?.target || 'renders');
   const projectId = String(req.body?.projectId || 'proj_default').trim();
-  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
-    res.status(400).json({ error: 'Invalid projectId' });
-    return;
-  }
-  const storageRoot = path.resolve(config.storageDir);
-  let folderPath = storageRoot;
-  if (target === 'renders') {
-    folderPath = path.resolve(storageRoot, 'projects', projectId, 'renders');
-  } else if (target === 'avatars') {
-    folderPath = path.resolve(storageRoot, 'projects', projectId, 'avatars');
-  } else if (target === 'avatar-profiles') {
-    folderPath = path.resolve(storageRoot, 'avatar-profiles');
-  } else if (target === 'assets') {
-    folderPath = path.resolve(storageRoot, 'projects', projectId, 'assets');
-  }
-  if (folderPath !== storageRoot && !folderPath.startsWith(storageRoot + path.sep)) {
-    res.status(400).json({ error: 'Invalid target folder path' });
+  const resolved = resolveProjectFolder(projectId, target);
+  if (!resolved.ok) {
+    res.status(resolved.status).json({ code: resolved.code, error: resolved.error });
     return;
   }
 
-  fs.mkdirSync(folderPath, { recursive: true });
+  fs.mkdirSync(resolved.absolutePath, { recursive: true });
+  if (process.env.DHW_SKIP_OPEN_FOLDER === '1') {
+    res.json({
+      opened: true,
+      projectId,
+      target,
+      relativePath: resolved.relativePath,
+    });
+    return;
+  }
   try {
     const cmd =
       process.platform === 'win32'
@@ -1411,7 +1632,7 @@ workbenchRouter.post('/workbench/open-folder', async (req, res) => {
         : process.platform === 'darwin'
           ? 'open'
           : 'xdg-open';
-    const child = spawn(cmd, [path.resolve(folderPath)], {
+    const child = spawn(cmd, [resolved.absolutePath], {
       detached: true,
       stdio: 'ignore',
     });
@@ -1422,7 +1643,12 @@ workbenchRouter.post('/workbench/open-folder', async (req, res) => {
         resolve();
       });
     });
-    res.json({ opened: true, path: folderPath });
+    res.json({
+      opened: true,
+      projectId,
+      target,
+      relativePath: resolved.relativePath,
+    });
   } catch (err) {
     console.error('[workbench/open-folder] Spawn failed:', err);
     res.status(500).json({
@@ -1458,6 +1684,7 @@ workbenchRouter.get('/video-projects/:projectId/drafts/:revision', (req, res) =>
 workbenchRouter.put('/video-projects/:projectId/drafts/:revision', (req, res) => {
   const { projectId } = req.params;
   const baseRevision = Number(req.params.revision);
+  const overwrite = req.body?.overwrite === true;
 
   const rawTimeline = req.body?.timeline;
   const assetsById = getProjectAssetsMap(projectId);
@@ -1474,12 +1701,16 @@ workbenchRouter.put('/video-projects/:projectId/drafts/:revision', (req, res) =>
       timeline: validation.timeline,
       narrationAssetId: validation.timeline.narration.assetId,
       status: 'ready',
-      expectedBaseRevision: baseRevision,
+      expectedBaseRevision: overwrite ? undefined : baseRevision,
     });
     draftId = inserted.draftId;
   } catch (err) {
     if (err instanceof WorkbenchRouteError) {
-      res.status(err.statusCode).json({ error: err.message });
+      res.status(err.statusCode).json({
+        code: err.statusCode === 409 ? 'DRAFT_CONFLICT' : 'WORKBENCH_ERROR',
+        error: err.message,
+        ...(err.details ? { details: err.details } : {}),
+      });
       return;
     }
     throw err;
@@ -1506,6 +1737,7 @@ const avatarClipsRequestSchema = z.object({
     .optional(),
   model: z.enum(['heygen-avatar-6-turbo', 'heygen-avatar-6']).optional(),
   resolution: z.enum(['1080p', '2k']).optional(),
+  allowLocalFallback: z.boolean().optional(),
 });
 
 workbenchRouter.post(
@@ -1537,8 +1769,8 @@ workbenchRouter.post(
     let assetsById = getProjectAssetsMap(projectId);
 
     const narrationAsset = assetsById.get(timeline.narration.assetId);
-    if (!narrationAsset) {
-      res.status(400).json({ error: 'Narration asset missing' });
+    if (!narrationAsset || narrationAsset.status !== 'ready') {
+      res.status(400).json({ error: '口播素材缺失或尚未就绪' });
       return;
     }
 
@@ -1546,10 +1778,28 @@ workbenchRouter.post(
     const explicitPortrait = parsedBody.data.portraitAssetId
       ? assetsById.get(parsedBody.data.portraitAssetId)
       : undefined;
-    const fallbackPortrait =
-      explicitPortrait ||
-      (defaultProfile ? assetsById.get(defaultProfile.primaryImageAssetId) : undefined) ||
-      Array.from(assetsById.values()).find((a) => a.kind === 'portrait');
+    let fallbackPortrait =
+      explicitPortrait && explicitPortrait.status === 'ready'
+        ? explicitPortrait
+        : defaultProfile
+          ? assetsById.get(defaultProfile.primaryImageAssetId)
+          : undefined;
+    if (!fallbackPortrait || fallbackPortrait.status !== 'ready') {
+      const importId =
+        defaultProfile?.primaryImageAssetId || parsedBody.data.portraitAssetId;
+      if (importId) {
+        try {
+          const localId = ensureAssetInProject(projectId, importId);
+          assetsById = getProjectAssetsMap(projectId);
+          fallbackPortrait = assetsById.get(localId);
+        } catch {
+          fallbackPortrait = undefined;
+        }
+      }
+    }
+    if (!fallbackPortrait || fallbackPortrait.status !== 'ready') {
+      fallbackPortrait = firstReadyAsset(assetsById, (a) => a.kind === 'portrait');
+    }
 
     const avatarClipEntries = timeline.clips
       .map((clip, index) => ({ clip, index }))
@@ -1566,19 +1816,31 @@ workbenchRouter.post(
     );
     const progressReqId = parsedBody.data.requestId;
 
-    // F-18: Enforce local HeyGen preflight blockers (duration range + API key) without extra upstream calls on cache hits
-    if (parsedBody.data.channel === 'heygen-direct') {
+    // V-102 / F-18: block HeyGen preflight failures before any upstream submit, including auto when a key is configured.
+    const requestedChannel = parsedBody.data.channel || 'auto';
+    const heygenWouldRun =
+      requestedChannel === 'heygen-direct' ||
+      (requestedChannel === 'auto' && hasEffectiveHeyGenKey());
+    if (heygenWouldRun) {
       const localBlockers: string[] = [];
       const eff = getEffectiveHeyGenConfig();
-      if (!eff.apiKey) {
+      if (requestedChannel === 'heygen-direct' && !eff.apiKey) {
         localBlockers.push('尚未配置 HeyGen API Key，无法使用直连通道生成视频。');
       }
-      const { min: minSec, max: maxSec } = HEYGEN_USAGE_SPEC.clipDurationRangeSec;
       avatarClipEntries.forEach(({ clip }, idx) => {
-        const durSec = Math.max(0, (clip.endFrame - clip.startFrame) / fps);
-        if (!Number.isFinite(durSec) || durSec < minSec || durSec > maxSec) {
+        const durSec = heygenClipDurationSec({
+          startFrame: clip.startFrame,
+          endFrame: clip.endFrame,
+          fps,
+          narrationDurationMs: narrationAsset.durationMs,
+        });
+        const durationBlock = heygenDurationBlocker(
+          durSec,
+          HEYGEN_USAGE_SPEC.clipDurationRangeSec,
+        );
+        if (durationBlock) {
           localBlockers.push(
-            `第 ${idx + 1} 段口播时长为 ${durSec.toFixed(1)} 秒，单段口播音频时长须在 ${minSec}–${maxSec} 秒之间。`,
+            avatarClipEntries.length > 1 ? `第 ${idx + 1} 段：${durationBlock}` : durationBlock,
           );
         }
       });
@@ -1633,6 +1895,11 @@ workbenchRouter.post(
       parsedBody.data.channel && parsedBody.data.channel !== 'auto'
         ? parsedBody.data.channel
         : undefined;
+    let degraded = false;
+    let degradedFrom: string | null = null;
+    let degradedReason: string | null = null;
+    let fallbackCode: string | null = null;
+    const generationStartedAt = Date.now();
 
     try {
       for (let seq = 0; seq < avatarClipEntries.length; seq++) {
@@ -1654,42 +1921,87 @@ workbenchRouter.post(
             detail: `第 ${seq + 1} 段缺少可用形象图素材`,
             status: 'failed',
           });
-          res
-            .status(400)
-            .json({ error: `No portrait asset for avatar clip ${i}` });
+          res.status(400).json({ error: `第 ${seq + 1} 段缺少可用形象图素材` });
           return;
         }
 
-        const startPct = 10 + Math.round((seq / Math.max(1, avatarClipEntries.length)) * 80);
+        const clipCount = Math.max(1, avatarClipEntries.length);
+        let stageName = 'generating';
+        let stageDetail = `正在生成第 ${seq + 1}/${avatarClipEntries.length} 段口播（${clipDurSec.toFixed(2)} 秒，形象：${portraitToUse.name}）`;
+        let liveProgress = mapClipProgressToOverall(seq, clipCount, 8);
+        let stageCeiling = mapClipProgressToOverall(seq, clipCount, 20);
+        const elapsedNote = () =>
+          `已耗时 ${((Date.now() - generationStartedAt) / 1000).toFixed(1)} 秒`;
         updateAvatarClipsProgress(progressReqId, {
-          stage: 'generating',
-          progress: startPct,
-          detail: `正在生成第 ${seq + 1}/${avatarClipEntries.length} 段口播（${clipDurSec.toFixed(2)}s，形象：${portraitToUse.name}），等待云端/本机返回...`,
+          stage: stageName,
+          progress: liveProgress,
+          detail: `${stageDetail}，${elapsedNote()}`,
           completedClips: seq,
           currentClipIndex: seq + 1,
           currentClipDurationSec: clipDurSec,
         });
+        const progressTimer = setInterval(() => {
+          liveProgress = tickProgressWithinStage(liveProgress, stageCeiling);
+          updateAvatarClipsProgress(progressReqId, {
+            stage: stageName,
+            progress: liveProgress,
+            detail: `${stageDetail}，${elapsedNote()}`,
+            completedClips: seq,
+            currentClipIndex: seq + 1,
+            currentClipDurationSec: clipDurSec,
+          });
+        }, 700);
 
         const matchedProfile = findAvatarProfileByPrimaryAsset(projectId, portraitToUse.id);
-        const resClip = await getOrCreateAvatarClip({
-          projectId,
-          portraitAsset: portraitToUse,
-          narrationAsset,
-          startFrame: clip.startFrame,
-          endFrame: clip.endFrame,
-          fps: timeline.canvas.fps,
-          channel: parsedBody.data.channel,
-          model: parsedBody.data.model ?? defaultProfile?.defaultModel,
-          resolution: parsedBody.data.resolution ?? defaultProfile?.defaultResolution,
-          performancePrompt:
-            parsedBody.data.performancePrompt ?? (defaultProfile?.motionPrompt || undefined),
-          heygenAssetId: matchedProfile?.heygenAssetId ?? null,
-          onHeyGenAssetIdResolved: matchedProfile
-            ? (resolvedId) => updateAvatarProfileHeyGenAssetId(matchedProfile.id, resolvedId)
-            : undefined,
-        });
+        let resClip: Awaited<ReturnType<typeof getOrCreateAvatarClip>>;
+        try {
+          resClip = await getOrCreateAvatarClip({
+            projectId,
+            portraitAsset: portraitToUse,
+            narrationAsset,
+            startFrame: clip.startFrame,
+            endFrame: clip.endFrame,
+            fps: timeline.canvas.fps,
+            channel: parsedBody.data.channel,
+            model: parsedBody.data.model ?? defaultProfile?.defaultModel,
+            resolution: parsedBody.data.resolution ?? defaultProfile?.defaultResolution,
+            performancePrompt:
+              parsedBody.data.performancePrompt ?? (defaultProfile?.motionPrompt || undefined),
+            heygenAssetId: matchedProfile?.heygenAssetId ?? null,
+            allowLocalFallback: parsedBody.data.allowLocalFallback,
+            onHeyGenAssetIdResolved: matchedProfile
+              ? (resolvedId) => updateAvatarProfileHeyGenAssetId(matchedProfile.id, resolvedId)
+              : undefined,
+            onProgress: (event) => {
+              stageName = event.stage;
+              stageDetail = `第 ${seq + 1}/${avatarClipEntries.length} 段：${event.detail}`;
+              const mapped = mapClipProgressToOverall(seq, clipCount, event.clipProgress);
+              liveProgress = Math.max(liveProgress, mapped);
+              stageCeiling = Math.min(
+                96,
+                mapClipProgressToOverall(seq, clipCount, Math.min(100, event.clipProgress + 12)),
+              );
+              updateAvatarClipsProgress(progressReqId, {
+                stage: stageName,
+                progress: liveProgress,
+                detail: `${stageDetail}，${elapsedNote()}`,
+                completedClips: seq,
+                currentClipIndex: seq + 1,
+                currentClipDurationSec: clipDurSec,
+              });
+            },
+          });
+        } finally {
+          clearInterval(progressTimer);
+        }
 
         channelUsed = resClip.channelUsed;
+        if (resClip.fallback || resClip.degraded) {
+          degraded = true;
+          degradedFrom = resClip.degradedFrom ?? degradedFrom;
+          degradedReason = resClip.fallbackReason ?? resClip.degradedReason ?? degradedReason;
+          fallbackCode = resClip.fallbackCode ?? fallbackCode;
+        }
         clip.assetId = resClip.assetId;
         clip.sourceStartFrame = 0;
         clip.muted = true;
@@ -1699,6 +2011,12 @@ workbenchRouter.post(
           cached: resClip.cached,
           provider: resClip.provider,
           providerJobId: resClip.providerJobId ?? null,
+          degraded: resClip.degraded,
+          degradedFrom: resClip.degradedFrom ?? null,
+          degradedReason: resClip.degradedReason ?? null,
+          fallback: Boolean(resClip.fallback),
+          fallbackReason: resClip.fallbackReason ?? null,
+          fallbackCode: resClip.fallbackCode ?? null,
         });
 
         const donePct =
@@ -1750,13 +2068,21 @@ workbenchRouter.post(
         >,
       );
 
+      const outcome = describeAvatarOutcome({
+        fallback: degraded,
+        fallbackReason: degradedReason,
+        degraded,
+        degradedReason,
+        channelUsed,
+        clipsGenerated: generatedClips.length,
+      });
       updateAvatarClipsProgress(progressReqId, {
-        stage: 'completed',
+        stage: degraded ? 'degraded' : 'completed',
         progress: 100,
-        detail: `全部 ${generatedClips.length} 段数字人口播已生成并写入草稿 Revision #${newRevision}`,
+        detail: outcome.detail,
         completedClips: generatedClips.length,
         channel: channelUsed,
-        status: 'completed',
+        status: degraded ? 'degraded' : 'completed',
       });
 
       res.json({
@@ -1764,21 +2090,40 @@ workbenchRouter.post(
         jobId,
         clipsGenerated: generatedClips.length,
         channelUsed,
+        degraded,
+        degradedFrom,
+        degradedReason,
+        fallback: degraded,
+        fallbackReason: degraded ? degradedReason : null,
+        fallbackCode: degraded ? fallbackCode : null,
         draft,
         timeline: validation.timeline,
         assetUrls: resolveTimelineAssetUrls(validation.timeline, assetsById),
         generatedClips,
       });
     } catch (err) {
-      let friendlyMsg = err instanceof Error ? err.message : String(err);
-      if (err instanceof HeyGenApiError) {
-        if (err.code === 'insufficient_credit' || err.statusCode === 402) {
-          friendlyMsg = `HeyGen 账户余额或积分不足，请前往 HeyGen 控制台充值后再重试。（${err.message}）`;
-        } else if (err.code === 'unauthorized' || err.statusCode === 401) {
-          friendlyMsg = `HeyGen API Key 无效或已过期，请在右上角 HeyGen 配置抽屉中更新密钥。（${err.message}）`;
-        } else if (err.statusCode === 429) {
-          friendlyMsg = `HeyGen 请求触发限流（429），请稍后再试。（${err.message}）`;
-        }
+      const providerError =
+        err instanceof HeyGenApiError
+          ? userFacingProviderMessage({
+              status: err.statusCode,
+              code: err.code,
+              message: err.message,
+            })
+          : err instanceof AvatarProviderError
+            ? userFacingProviderMessage({
+                status: err.statusCode,
+                code: err.code,
+                message: err.message,
+              })
+            : userFacingProviderMessage({
+                message: err instanceof Error ? err.message : String(err),
+              });
+      const friendlyMsg =
+        err instanceof AvatarProviderError && err.code === 'HEYGEN_PREFLIGHT_BLOCKED'
+          ? err.message
+          : providerError.message;
+      if (providerError.technical) {
+        console.warn(`[avatar] upstream detail: ${providerError.technical}`);
       }
       updateAvatarClipsProgress(progressReqId, {
         stage: 'failed',
@@ -1798,15 +2143,16 @@ workbenchRouter.post(
       }
       if (err instanceof AvatarProviderError) {
         res.status(err.statusCode).json({
-          error: err.message,
+          error: friendlyMsg,
+          rawError: err.message,
           errorCode: err.code,
           channel: err.channel,
         });
         return;
       }
-      const msg = err instanceof Error ? err.message : String(err);
       res.status(500).json({
-        error: msg,
+        error: friendlyMsg,
+        rawError: err instanceof Error ? err.message : String(err),
         ...(parsedBody.data.channel ? { channel: parsedBody.data.channel } : {}),
       });
     }
@@ -1858,6 +2204,7 @@ workbenchRouter.post('/video-projects/:projectId/renders', (req, res) => {
 });
 
 workbenchRouter.get('/video-projects/:projectId/jobs', (req, res) => {
+  if (rejectMissingProject(res, req.params.projectId)) return;
   const rows = db
     .prepare('SELECT * FROM jobs WHERE project_id = ? ORDER BY created_at DESC LIMIT 50')
     .all(req.params.projectId) as Record<string, unknown>[];
@@ -2026,10 +2373,21 @@ workbenchRouter.post('/video-projects/:projectId/demo-assets', async (req, res) 
       });
     }
 
-    res.status(201).json({ assets: created });
+    res.status(201).json({
+      assets: created,
+      message: `已入库 ${created.length} 个演示素材`,
+    });
   } catch (err) {
+    if (isMissingMediaToolError(err)) {
+      res.status(503).json({
+        code: 'FFMPEG_MISSING',
+        error: '服务器未安装 FFmpeg/FFprobe，无法生成演示素材。请打开「环境体检」安装修复。',
+      });
+      return;
+    }
     res.status(500).json({
-      error: err instanceof Error ? err.message : String(err),
+      code: 'DEMO_ASSETS_FAILED',
+      error: '生成演示素材失败，请稍后重试',
     });
   }
 });

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
 import { config } from './config.js';
+import { db } from './db.js';
 
 interface SignedTokenPayload {
   op: 'upload' | 'download';
@@ -84,6 +85,29 @@ export function verifyStorageToken(
   }
 }
 
+export function removeStorageObjectIfUnreferenced(
+  storageKey: string,
+  ignoreAssetId?: string,
+): boolean {
+  const row = ignoreAssetId
+    ? (db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM assets WHERE storage_key = ? AND id != ?`,
+        )
+        .get(storageKey, ignoreAssetId) as { n: number } | undefined)
+    : (db
+        .prepare(`SELECT COUNT(*) AS n FROM assets WHERE storage_key = ?`)
+        .get(storageKey) as { n: number } | undefined);
+  if (Number(row?.n || 0) > 0) return false;
+  try {
+    const absPath = resolveStoragePath(storageKey);
+    if (fs.existsSync(absPath)) fs.rmSync(absPath, { force: true });
+  } catch {
+    return false;
+  }
+  return true;
+}
+
 export function resolveStoragePath(storageKey: string): string {
   const normalized = storageKey.replace(/^\/+/, '').replace(/\.\./g, '');
   const full = path.resolve(config.storageDir, normalized);
@@ -140,6 +164,17 @@ storageRouter.put('/upload/:token', (req, res) => {
     return;
   }
 
+  const readyAsset = db
+    .prepare(`SELECT id FROM assets WHERE storage_key = ? AND status = 'ready' LIMIT 1`)
+    .get(payload.key) as { id: string } | undefined;
+  if (readyAsset) {
+    res.status(409).json({
+      code: 'ASSET_ALREADY_READY',
+      error: '素材已入库，不能再用旧的上传地址覆盖文件。',
+    });
+    return;
+  }
+
   const nowSec = Math.floor(Date.now() / 1000);
   pruneConsumedJtis(nowSec);
   const tokenKey = payload.jti || req.params.token;
@@ -186,8 +221,14 @@ storageRouter.put('/upload/:token', (req, res) => {
     }
   };
 
-  req.on('aborted', cleanupPartial);
-  req.on('error', cleanupPartial);
+  const failUpload = () => {
+    cleanupPartial();
+    // R-02: a failed or aborted PUT must not burn the one-time token
+    consumedUploadJtis.delete(tokenKey);
+  };
+
+  req.on('aborted', failUpload);
+  req.on('error', failUpload);
 
   req.on('data', (chunk: Buffer) => {
     if (aborted) return;
@@ -196,10 +237,11 @@ storageRouter.put('/upload/:token', (req, res) => {
       cleanupPartial();
       req.unpipe(writeStream);
       req.resume();
+      consumedUploadJtis.delete(tokenKey);
       if (!res.headersSent) {
         res.status(413).json({
           code: 'PAYLOAD_TOO_LARGE',
-          error: `Upload exceeds maximum allowed size (${maxBytes} bytes)`,
+          error: `上传超过允许的最大体积（${maxBytes} 字节）`,
         });
       }
       return;
@@ -210,13 +252,17 @@ storageRouter.put('/upload/:token', (req, res) => {
   req.pipe(writeStream);
 
   writeStream.on('finish', () => {
-    if (aborted || res.headersSent) return;
+    if (aborted || res.headersSent) {
+      consumedUploadJtis.delete(tokenKey);
+      return;
+    }
     try {
       fs.renameSync(tempPath, destPath);
     } catch (err) {
       cleanupPartial();
+      consumedUploadJtis.delete(tokenKey);
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to finalize upload',
+        error: err instanceof Error ? err.message : '上传收尾失败，请重试',
       });
       return;
     }
@@ -229,6 +275,7 @@ storageRouter.put('/upload/:token', (req, res) => {
 
   writeStream.on('error', (err) => {
     cleanupPartial();
+    consumedUploadJtis.delete(tokenKey);
     if (res.headersSent) return;
     res.status(500).json({ error: err.message });
   });

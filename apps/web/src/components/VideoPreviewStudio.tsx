@@ -25,6 +25,7 @@ export interface VideoPreviewStudioProps {
   renderJob?: JobRecord | null;
   renderDownloadUrl?: string | null;
   renderError?: string | null;
+  workerOnline?: boolean;
   onSubmitRender?: () => void;
   onRefresh: () => Promise<void> | void;
   onOpenOutputsCenter: () => void;
@@ -121,6 +122,7 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
   renderJob,
   renderDownloadUrl,
   renderError,
+  workerOnline = true,
   onSubmitRender,
   onRefresh,
   onOpenOutputsCenter,
@@ -146,7 +148,7 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
   const handleOpenFolder = async () => {
     try {
       const res = await openLocalFolder('avatars', projectId);
-      setFolderNotice(`已打开本地目录：${res.path}`);
+      setFolderNotice(`已打开本地目录：${res.relativePath}`);
     } catch (err) {
       setFolderNotice(`打开目录失败：${formatApiError(err)}`);
     }
@@ -257,6 +259,9 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
               {draft
                 ? `当前草稿版本 Rev.${draft.revision}${timelineDirty ? '（有未保存的字幕/配乐改动，导出时将自动保存）' : ''}`
                 : '请先在步骤 3 生成草稿或数字人口播后再导出最终成片'}
+              {!workerOnline
+                ? '。渲染工作进程未在线，导出按钮已禁用，请先启动 render-worker 或使用包含渲染进程的便携包。'
+                : ''}
             </span>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -265,7 +270,12 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
                 type="button"
                 className="btn-glow btn-sm"
                 data-testid="step4-submit-render-btn"
-                disabled={Boolean(busy) || !draft || isRendering}
+                disabled={Boolean(busy) || !draft || isRendering || !workerOnline}
+                title={
+                  workerOnline
+                    ? '把当前草稿合成为最终成片'
+                    : '渲染工作进程未在线，请先启动 render-worker'
+                }
                 onClick={onSubmitRender}
               >
                 {isRendering

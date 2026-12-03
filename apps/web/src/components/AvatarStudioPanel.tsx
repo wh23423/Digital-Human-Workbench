@@ -593,7 +593,7 @@ export const AvatarStudioPanel: React.FC<AvatarStudioPanelProps> = ({
                 <strong>主形象照（必填）</strong>：JPG / PNG / WebP，推荐 9:16 竖屏（≥ 720×1280），光线均匀、正面免冠、无墨镜或遮挡。
               </li>
               <li>
-                <strong>辅助造型图（可选，最多 3 张）</strong>：不同服装/光线的半身人像，归档留存供多造型切换。
+                <strong>辅助造型图（可选，最多 6 张）</strong>：不同服装/光线的半身人像，归档留存供多造型切换。
               </li>
               <li>
                 <strong>参考人声音频（可选）</strong>：5–30 秒无背景音干声（WAV / MP3），自动随形象归档，供第 2 步声音克隆使用。
@@ -684,7 +684,7 @@ export const AvatarStudioPanel: React.FC<AvatarStudioPanelProps> = ({
               ) : (
                 <div className="avatar-slot-placeholder">
                   <strong>辅助造型图（可选）</strong>
-                  <span>最多 3 张不同服装/光线人像</span>
+                  <span>最多 6 张不同服装/光线人像</span>
                   <span className="muted">归档至本地形象目录</span>
                 </div>
               )}

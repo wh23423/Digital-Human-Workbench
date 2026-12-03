@@ -10,7 +10,9 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '../..');
-export const PROD_DB_PATH = 'E:\\DigitalHumanRuntime\\data\\workbench.db';
+export const PROD_DB_PATH =
+  process.env.DHW_GUARD_DB_PATH ||
+  path.join(os.tmpdir(), 'dhw-prod-db-guard', 'workbench.db');
 
 export function captureProdDbSnapshot() {
   if (!fs.existsSync(PROD_DB_PATH)) {
@@ -116,9 +118,13 @@ async function killProcessTree(proc) {
       });
     } else {
       try {
-        proc.kill('SIGKILL');
+        process.kill(-proc.pid, 'SIGKILL');
       } catch {
-        // ignore
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -193,6 +199,7 @@ export class TestRuntimeHarness {
     this.apiProc = spawn(process.execPath, cmdArgs, {
       cwd: REPO_ROOT,
       env,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     this.apiProc.stdout.on('data', (chunk) => this.logs.push(chunk.toString('utf8')));
@@ -219,19 +226,28 @@ export class TestRuntimeHarness {
     }
 
     assert.ok(health && health.ok === true, `@dh/api /health failed:\n${this.logs.join('')}`);
+    assert.equal(health.runtimeRoot, undefined);
+    assert.equal(health.dataDir, undefined);
+    const secretsPath = path.join(this.tmpRoot, 'data', '.secrets.json');
+    const secrets = JSON.parse(fs.readFileSync(secretsPath, 'utf8'));
+    const doctorResp = await fetch(`${this.apiBase}/api/system/env-check`, {
+      headers: { 'X-Workbench-Token': secrets.apiAuthToken },
+    });
+    assert.equal(doctorResp.status, 200);
+    const doctor = await doctorResp.json();
     assert.equal(
-      path.resolve(health.runtimeRoot),
+      path.resolve(doctor.runtimeRoot),
       path.resolve(this.tmpRoot),
-      `runtimeRoot mismatch: ${health.runtimeRoot}`,
+      `runtimeRoot mismatch: ${doctor.runtimeRoot}`,
     );
     assert.equal(
-      path.resolve(health.dataDir),
+      path.resolve(doctor.dataDir),
       path.resolve(path.join(this.tmpRoot, 'data')),
-      `dataDir mismatch: ${health.dataDir}`,
+      `dataDir mismatch: ${doctor.dataDir}`,
     );
     assert.ok(
-      !String(health.dataDir).toLowerCase().includes('digitalhumanruntime'),
-      `Isolation violated! dataDir=${health.dataDir}`,
+      !String(doctor.dataDir).toLowerCase().includes('digitalhumanruntime'),
+      `Isolation violated! dataDir=${doctor.dataDir}`,
     );
     return health;
   }

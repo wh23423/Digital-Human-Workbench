@@ -10,6 +10,7 @@ import {
   validateTimelineWithAssets,
 } from '@dh/shared';
 import { config } from '../config.js';
+import { PublicApiError, toPublicError } from '../public-error.js';
 import { db } from '../db.js';
 import { generateDraftTimeline } from '../providers/agent.js';
 import {
@@ -123,7 +124,7 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
   '2024-11-05',
 ] as const;
 const MCP_SERVER_NAME = 'digital-human-workbench-mcp';
-const MCP_SERVER_VERSION = '1.0.0';
+const MCP_SERVER_VERSION = '1.0.4';
 const MCP_SESSION_TTL_MS = 30 * 60 * 1000;
 const MCP_MAX_SESSIONS = 100;
 const MCP_MAX_SSE_CLIENTS = 20;
@@ -476,9 +477,19 @@ export const MCP_RESOURCES = [
 export async function callMcpTool(
   toolName: string,
   rawArgs: Record<string, unknown> = {},
-): Promise<{ ok: boolean; durationMs: number; result?: unknown; error?: string }> {
+): Promise<{
+  ok: boolean;
+  durationMs: number;
+  result?: unknown;
+  error?: string;
+  errorCode?: string;
+}> {
   const t0 = performance.now();
-  const projectId = String(rawArgs.projectId || 'proj_default');
+  const explicitProjectId =
+    rawArgs.projectId !== undefined && rawArgs.projectId !== null
+      ? String(rawArgs.projectId).trim()
+      : '';
+  const projectId = explicitProjectId || 'proj_default';
   const activeId = `act_${crypto.randomUUID().slice(0, 8)}`;
   const argsSummary = formatArgsSummary(rawArgs);
   activeCallMap.set(activeId, {
@@ -490,6 +501,24 @@ export async function callMcpTool(
   });
 
   try {
+    const toolsRequiringProject = new Set([
+      'workbench_list_assets',
+      'workbench_synthesize_narration',
+      'workbench_generate_draft',
+      'workbench_generate_avatar_clips',
+      'workbench_submit_render',
+      'workbench_list_avatar_profiles',
+      'workbench_create_avatar_profile',
+    ]);
+    if (toolsRequiringProject.has(toolName) && !explicitProjectId) {
+      throw new Error('缺少 projectId，请明确指定要操作的项目');
+    }
+    if (explicitProjectId && toolName !== 'workbench_list_projects') {
+      const exists = db.prepare('SELECT id FROM projects WHERE id = ?').get(explicitProjectId);
+      if (!exists) {
+        throw new Error(`Project not found: ${explicitProjectId}`);
+      }
+    }
     let result: unknown;
 
     switch (toolName) {
@@ -564,7 +593,7 @@ export async function callMcpTool(
           }
         }
         const kind = rawArgs.kind ? String(rawArgs.kind) : null;
-        const limit = Math.max(1, Math.min(100, Number(rawArgs.limit || 20)));
+        const limit = parseListLimit(rawArgs.limit);
         const rows = (
           kind
             ? db
@@ -858,8 +887,14 @@ export async function callMcpTool(
           assetId: string;
           cached: boolean;
           provider: string;
+          fallback: boolean;
+          fallbackReason: string | null;
+          fallbackCode: string | null;
         }> = [];
         let channelUsed: string | undefined;
+        let fallback = false;
+        let fallbackReason: string | null = null;
+        let fallbackCode: string | null = null;
 
         for (let i = 0; i < updatedClips.length; i++) {
           const clip = updatedClips[i];
@@ -889,6 +924,11 @@ export async function callMcpTool(
               : undefined,
           });
           channelUsed = res.channelUsed;
+          if (res.fallback || res.degraded) {
+            fallback = true;
+            fallbackReason = res.fallbackReason ?? res.degradedReason ?? fallbackReason;
+            fallbackCode = res.fallbackCode ?? fallbackCode;
+          }
           updatedClips[i] = { ...clip, assetId: res.assetId, sourceStartFrame: 0, muted: true };
           const clipAssetRow = db
             .prepare('SELECT * FROM assets WHERE id = ?')
@@ -901,6 +941,9 @@ export async function callMcpTool(
             assetId: res.assetId,
             cached: res.cached,
             provider: res.provider,
+            fallback: Boolean(res.fallback || res.degraded),
+            fallbackReason: res.fallbackReason ?? res.degradedReason ?? null,
+            fallbackCode: res.fallbackCode ?? null,
           });
         }
 
@@ -932,6 +975,9 @@ export async function callMcpTool(
         result = {
           jobId,
           channelUsed,
+          fallback,
+          fallbackReason,
+          fallbackCode,
           draft,
           timeline: validation.timeline,
           assetUrls,
@@ -1087,9 +1133,14 @@ export async function callMcpTool(
     return { ok: true, durationMs: roundedMs, result };
   } catch (err) {
     const durationMs = performance.now() - t0;
-    const msg = err instanceof Error ? err.message : String(err);
-    recordMcpCall(toolName, false, durationMs, argsSummary, undefined, msg);
-    return { ok: false, durationMs: Math.round(durationMs), error: msg };
+    const pub = toPublicError(err);
+    recordMcpCall(toolName, false, durationMs, argsSummary, undefined, pub.error);
+    return {
+      ok: false,
+      durationMs: Math.round(durationMs),
+      error: pub.error,
+      errorCode: pub.code,
+    };
   } finally {
     activeCallMap.delete(activeId);
   }
@@ -1121,9 +1172,9 @@ function extractScriptFromPrompt(prompt: string): string {
     return colonMatch[1].trim();
   }
   if (prompt.includes('停顿')) {
-    return '欢迎使用数字人智能工作台，[停顿0.8s]现在由 MCP Agent 自动协同 Breeze TTS 2 与本地渲染管线为您完成制作。';
+    return '欢迎使用数字人工作台。[停顿0.8s]现在开始。';
   }
-  return '欢迎使用数字人智能工作台，现在由 MCP Agent 自动完成语音合成与剪辑编排。';
+  return '欢迎使用数字人工作台。';
 }
 
 function extractStyleInstruction(prompt: string): string {
@@ -1585,7 +1636,12 @@ async function handleSingleJsonRpcRequest(
                 text: JSON.stringify(
                   execRes.ok
                     ? { ok: true, durationMs: execRes.durationMs, data: execRes.result }
-                    : { ok: false, durationMs: execRes.durationMs, error: execRes.error },
+                    : {
+                        ok: false,
+                        durationMs: execRes.durationMs,
+                        error: execRes.error,
+                        errorCode: execRes.errorCode,
+                      },
                   null,
                   2,
                 ),
@@ -1649,6 +1705,7 @@ async function handleSingleJsonRpcRequest(
       },
     };
   } catch (err) {
+    const pub = toPublicError(err);
     return {
       isNotification: false,
       response: {
@@ -1656,11 +1713,20 @@ async function handleSingleJsonRpcRequest(
         id,
         error: {
           code: -32603,
-          message: err instanceof Error ? err.message : String(err),
+          message: `${pub.error}（${pub.code}）`,
         },
       },
     };
   }
+}
+
+function parseListLimit(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === '') return 20;
+  const n = typeof raw === 'number' ? raw : Number(String(raw));
+  if (!Number.isInteger(n) || n < 1 || n > 100) {
+    throw new PublicApiError('INVALID_ARGUMENT', 'limit 必须是 1 到 100 的整数');
+  }
+  return n;
 }
 
 mcpRouter.get('/', (req, res) => {
@@ -1816,9 +1882,10 @@ agentMcpApiRouter.get('/mcp/info', (_req, res) => {
   const bridgeScriptPath = path
     .join(config.repoRoot, 'scripts', 'mcp-stdio-bridge.mjs')
     .replace(/\\/g, '/');
-  const codexConfigSnippet = `[mcp_servers.digital-human-workbench]\nurl = "${endpointUrl}"`;
-  const codexCliCommand = `codex mcp add digital-human-workbench --url ${endpointUrl}`;
-  const codexStdioConfigSnippet = `[mcp_servers.digital-human-workbench]\ncommand = "node"\nargs = ["${bridgeScriptPath}"]\nenv = { WORKBENCH_MCP_URL = "${endpointUrl}" }`;
+  const bearer = `Bearer ${config.apiAuthToken}`;
+  const codexConfigSnippet = `[mcp_servers.digital-human-workbench]\nurl = "${endpointUrl}"\nhttp_headers = { Authorization = "${bearer}" }`;
+  const codexCliCommand = `codex mcp add digital-human-workbench --url ${endpointUrl} --bearer-token-env-var WORKBENCH_AUTH_TOKEN`;
+  const codexStdioConfigSnippet = `[mcp_servers.digital-human-workbench]\ncommand = "node"\nargs = ["${bridgeScriptPath}"]\nenv = { WORKBENCH_MCP_URL = "${endpointUrl}", WORKBENCH_AUTH_TOKEN = "${config.apiAuthToken}" }`;
 
   res.json({
     ok: true,
@@ -1837,6 +1904,9 @@ agentMcpApiRouter.get('/mcp/info', (_req, res) => {
       mcpServers: {
         'digital-human-workbench': {
           url: endpointUrl,
+          headers: {
+            Authorization: bearer,
+          },
         },
       },
     },

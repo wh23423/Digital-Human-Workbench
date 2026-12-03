@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useState } from 'react';
+import { useDrawerFocusTrap } from '../hooks/useDrawerFocusTrap.js';
 import {
   type EnvDoctorReport,
   type EnvRepairAction,
@@ -37,6 +38,7 @@ export const EnvDoctorModal: React.FC<EnvDoctorModalProps> = ({
   const [repairingAction, setRepairingAction] = useState<EnvRepairAction | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const dialogRef = useDrawerFocusTrap(open);
 
   const loadCheck = useCallback(async () => {
     setLoading(true);
@@ -112,6 +114,8 @@ export const EnvDoctorModal: React.FC<EnvDoctorModalProps> = ({
       }}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         style={{
           width: 'min(760px, 96vw)',
           maxHeight: '88vh',

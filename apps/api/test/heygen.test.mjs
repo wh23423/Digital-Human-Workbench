@@ -890,7 +890,8 @@ test('4. POST /api/heygen/verify & GET /api/heygen/status cover official v3 sche
   const rlRes = await apiFetch('/api/heygen/status');
   assert.equal(rlRes.body.status, 'query_failed');
   assert.equal(rlRes.body.errorCode, 'rate_limit_exceeded');
-  assert.match(rlRes.body.message, /7s/);
+  assert.match(rlRes.body.message, /7 秒/);
+  assert.doesNotMatch(rlRes.body.message, /Too many requests/);
 
   // 500 -> query_failed
   mockState.accountMode = 'upstream_500';
@@ -1824,14 +1825,34 @@ test('15. Concurrent auto vs explicit heygen-direct isolate fallback/errors whil
 
     assert.equal(autoFailRes.status, 200, `Expected auto fallback 200, got: ${autoFailRes.rawText}`);
     assert.equal(autoFailRes.body.channelUsed, 'local-ffmpeg');
+    assert.equal(autoFailRes.body.degraded, true);
+    assert.equal(autoFailRes.body.fallback, true);
+    assert.match(String(autoFailRes.body.fallbackReason), /余额|积分/);
+    assert.equal(autoFailRes.body.fallbackCode, 'insufficient_credit');
+    assert.match(String(autoFailRes.body.degradedReason), /余额|积分/);
+    assert.doesNotMatch(String(autoFailRes.body.degradedReason), /Your account|[A-Za-z]{4,}/);
+    assert.doesNotMatch(String(autoFailRes.body.fallbackReason), /Your account|[A-Za-z]{4,}/);
     assert.equal(explicitFailRes.status, 402, `Expected explicit 402, got: ${explicitFailRes.rawText}`);
     assert.equal(explicitFailRes.body.errorCode, 'insufficient_credit');
+    assert.match(String(explicitFailRes.body.error), /余额|积分/);
+    assert.doesNotMatch(String(explicitFailRes.body.error), /Your account/);
     assert.equal(explicitFailRes.body.channel, 'heygen-direct');
     assert.equal(
       mockState.requests.filter((r) => r.path === '/v3/models/avatars').length,
       1,
       'Upstream direct job must be coalesced to 1 submit across auto and explicit callers',
     );
+
+    const mcp = await import('../dist/mcp/server.js');
+    const mcpRes = await mcp.callMcpTool('workbench_generate_avatar_clips', {
+      projectId,
+      revision: baseRevision,
+    });
+    assert.equal(mcpRes.ok, true, mcpRes.error);
+    assert.equal(mcpRes.result.fallback, true);
+    assert.match(String(mcpRes.result.fallbackReason), /余额|积分/);
+    assert.equal(mcpRes.result.fallbackCode, 'insufficient_credit');
+    assert.doesNotMatch(JSON.stringify(mcpRes.result), /Your account|datatype mismatch/);
 
     // B. Success case: concurrent auto + explicit heygen-direct share single upstream paid job
     resetMockCounters();
@@ -1868,4 +1889,156 @@ test('15. Concurrent auto vs explicit heygen-direct isolate fallback/errors whil
     mockState.videoMode = 'ok';
     resetMockCounters();
   }
+});
+
+test('V-102 / F-18: auto channel blocks HeyGen preflight failures before any upstream submit', async () => {
+  mockState.accountMode = 'wallet';
+  mockState.videoMode = 'ok';
+  await apiFetch('/api/heygen/config', {
+    method: 'PUT',
+    body: JSON.stringify({
+      apiKey: 'hg_preflight_block_auto',
+      baseUrl: mockBaseUrl,
+      defaultModel: 'heygen-avatar-6-turbo',
+      defaultResolution: '1080p',
+    }),
+  });
+
+  const shortWav = path.join(tempRoot, 'fixtures', 'short-1_5s.wav');
+  await execFileAsync('ffmpeg', [
+    '-y',
+    '-f',
+    'lavfi',
+    '-i',
+    'sine=frequency=330:duration=1.5',
+    '-acodec',
+    'pcm_s16le',
+    '-ar',
+    '44100',
+    '-ac',
+    '1',
+    shortWav,
+  ]);
+
+  const projRes = await apiFetch('/api/projects', {
+    method: 'POST',
+    body: JSON.stringify({ name: 'Auto preflight block' }),
+  });
+  assert.equal(projRes.status, 201);
+  const projectId = projRes.body.project.id;
+  const portrait = await uploadMediaAsset(
+    projectId,
+    'portrait',
+    'portrait.png',
+    'image/png',
+    portraitPngPath,
+  );
+  const narration = await uploadMediaAsset(
+    projectId,
+    'narration',
+    'short.wav',
+    'audio/wav',
+    shortWav,
+  );
+  const draftRes = await apiFetch(`/api/video-projects/${projectId}/drafts`, {
+    method: 'POST',
+    body: JSON.stringify({
+      portraitAssetId: portrait.id,
+      narrationAssetId: narration.id,
+      layoutMode: 'full-avatar',
+    }),
+  });
+  assert.equal(draftRes.status, 201, draftRes.rawText);
+  resetMockCounters();
+  const blocked = await apiFetch(
+    `/api/video-projects/${projectId}/drafts/${draftRes.body.draft.revision}/avatar-clips`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ channel: 'auto', allowLocalFallback: true }),
+    },
+  );
+  assert.equal(blocked.status, 422, blocked.rawText);
+  assert.equal(blocked.body.code, 'HEYGEN_PREFLIGHT_BLOCKED');
+  assert.match(String(blocked.body.error), /2/);
+  assert.doesNotMatch(String(blocked.body.error), /[A-Za-z]{4,}/);
+  assert.equal(
+    mockState.requests.filter((r) => r.path === '/v3/models/avatars').length,
+    0,
+    'preflight block must not submit a paid HeyGen job',
+  );
+  resetMockCounters();
+  const blockedDirect = await apiFetch(
+    `/api/video-projects/${projectId}/drafts/${draftRes.body.draft.revision}/avatar-clips`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ channel: 'heygen-direct' }),
+    },
+  );
+  assert.equal(blockedDirect.status, 422, blockedDirect.rawText);
+  assert.equal(blockedDirect.body.code, 'HEYGEN_PREFLIGHT_BLOCKED');
+  assert.match(String(blockedDirect.body.error), /1\.50/);
+  assert.equal(
+    mockState.requests.filter((r) => r.path.startsWith('/v3/')).length,
+    0,
+    'a 1.5s narration must not reach HeyGen at all',
+  );
+});
+
+test('V-103: turning off local fallback returns the HeyGen error instead of a silent still', async () => {
+  mockState.accountMode = 'wallet';
+  mockState.videoMode = 'submit_402';
+  await apiFetch('/api/heygen/config', {
+    method: 'PUT',
+    body: JSON.stringify({
+      apiKey: 'hg_no_fallback_key',
+      baseUrl: mockBaseUrl,
+      defaultModel: 'heygen-avatar-6-turbo',
+      defaultResolution: '1080p',
+    }),
+  });
+  const projRes = await apiFetch('/api/projects', {
+    method: 'POST',
+    body: JSON.stringify({ name: 'No local fallback' }),
+  });
+  assert.equal(projRes.status, 201);
+  const projectId = projRes.body.project.id;
+  const portrait = await uploadMediaAsset(
+    projectId,
+    'portrait',
+    'portrait.png',
+    'image/png',
+    portraitPngPath,
+  );
+  const narration = await uploadMediaAsset(
+    projectId,
+    'narration',
+    'narration.wav',
+    'audio/wav',
+    narrationWavPath,
+  );
+  const draftRes = await apiFetch(`/api/video-projects/${projectId}/drafts`, {
+    method: 'POST',
+    body: JSON.stringify({
+      portraitAssetId: portrait.id,
+      narrationAssetId: narration.id,
+      captions: [{ text: '不允许静默降级。', startFrame: 0, endFrame: 90 }],
+    }),
+  });
+  assert.equal(draftRes.status, 201, draftRes.rawText);
+  const denied = await apiFetch(
+    `/api/video-projects/${projectId}/drafts/${draftRes.body.draft.revision}/avatar-clips`,
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        channel: 'auto',
+        allowLocalFallback: false,
+        performancePrompt: 'do not fall back',
+      }),
+    },
+  );
+  assert.equal(denied.status, 402, denied.rawText);
+  assert.equal(denied.body.errorCode, 'insufficient_credit');
+  assert.match(String(denied.body.error), /余额|积分/);
+  assert.doesNotMatch(String(denied.body.error), /Your account/);
+  mockState.videoMode = 'ok';
 });

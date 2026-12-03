@@ -111,6 +111,7 @@ export interface RenderCompleteRequest {
   sizeBytes: number;
   videoCodec: string;
   audioCodec: string | null;
+  sha256: string;
 }
 
 export interface RenderFailRequest {
@@ -199,6 +200,8 @@ export interface HeyGenStatusResponse {
   message: string;
   errorCode?: string;
   requestId?: string;
+  /** Upstream text for logs or an expandable detail. Not shown as the primary message. */
+  technicalDetail?: string;
   checkedAt: string;
   config: HeyGenConfigView;
   account?: HeyGenAccountSummary;
@@ -230,6 +233,7 @@ export interface HeyGenConfigUpdateRequest {
 export interface HeyGenConfigUpdateResponse {
   saved: boolean;
   verified: boolean;
+  preservedExistingKey?: boolean;
   status: HeyGenStatusResponse;
 }
 
@@ -250,6 +254,8 @@ export interface AvatarClipGenerationRequest {
   channel?: AvatarChannel;
   model?: HeyGenAvatarModel;
   resolution?: HeyGenResolution;
+  /** When false, auto mode returns the upstream error instead of a local still. Defaults to true. */
+  allowLocalFallback?: boolean;
 }
 
 export interface GeneratedAvatarClipInfo {
@@ -258,6 +264,13 @@ export interface GeneratedAvatarClipInfo {
   cached: boolean;
   provider: string;
   providerJobId?: string | null;
+  degraded?: boolean;
+  degradedFrom?: string | null;
+  degradedReason?: string | null;
+  /** True when auto mode substituted a local still after the paid provider failed. */
+  fallback?: boolean;
+  fallbackReason?: string | null;
+  fallbackCode?: string | null;
 }
 
 export interface AvatarClipGenerationResponse {
@@ -265,6 +278,12 @@ export interface AvatarClipGenerationResponse {
   jobId: string;
   clipsGenerated: number;
   channelUsed?: string;
+  degraded?: boolean;
+  degradedFrom?: string | null;
+  degradedReason?: string | null;
+  fallback?: boolean;
+  fallbackReason?: string | null;
+  fallbackCode?: string | null;
   draft: DraftRecord;
   timeline: import('./timeline.js').Timeline;
   assetUrls: Record<string, { url: string; mimeType: string; kind: string }>;
@@ -478,6 +497,7 @@ export interface BreezeCloudConfigUpdateRequest {
 export interface BreezeCloudConfigUpdateResponse {
   saved: boolean;
   verified: boolean;
+  preservedExistingKey?: boolean;
   status: BreezeCloudStatusResponse;
 }
 

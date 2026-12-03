@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useDrawerFocusTrap } from '../hooks/useDrawerFocusTrap.js';
 import {
   type BreezeDeployMirror,
   type BreezeDeployPreflight,
@@ -113,6 +114,8 @@ export const BreezeLocalDeployModal: React.FC<BreezeLocalDeployModalProps> = ({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [open, onClose]);
 
+  const dialogRef = useDrawerFocusTrap(open);
+
   if (!open) return null;
 
   const isRunning = deployState?.status === 'running';
@@ -153,6 +156,8 @@ export const BreezeLocalDeployModal: React.FC<BreezeLocalDeployModalProps> = ({
       onClick={onClose}
     >
       <div
+        ref={dialogRef}
+        tabIndex={-1}
         className="kaikou-modal breeze-deploy-modal"
         onClick={(e) => e.stopPropagation()}
       >
@@ -460,7 +465,7 @@ export const BreezeLocalDeployModal: React.FC<BreezeLocalDeployModalProps> = ({
           ) : deployState?.status === 'completed' ? (
             <>
               <button type="button" className="btn-glass" onClick={onClose}>
-                完成关闭
+                完成并关闭
               </button>
               <button
                 type="button"

@@ -80,7 +80,7 @@ export const OutputsDrawer: React.FC<OutputsDrawerProps> = ({
   const handleOpenFolder = async (target: 'renders' | 'avatars' | 'storage') => {
     try {
       const res = await openLocalFolder(target, projectId);
-      setNotice(`已在系统文件管理器中打开：${res.path}`);
+      setNotice(`已在系统文件管理器中打开：${res.relativePath}`);
     } catch (err) {
       setNotice(`打开目录失败：${formatApiError(err)}`);
     }

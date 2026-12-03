@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -38,6 +39,7 @@ export interface EnvDoctorReport {
   appVersion: string;
   platform: string;
   runtimeRoot: string;
+  dataDir: string;
   items: EnvCheckItem[];
 }
 
@@ -58,7 +60,7 @@ function getAppVersion(): string {
   } catch {
     // ignore
   }
-  return '1.0.2';
+  return '1.0.4';
 }
 
 function parseSemver(v: string): [number, number, number] {
@@ -332,6 +334,7 @@ export async function runEnvDoctorCheck(): Promise<EnvDoctorReport> {
     appVersion: getAppVersion(),
     platform: `${process.platform}-${process.arch}`,
     runtimeRoot: config.runtimeRoot,
+    dataDir: config.dataDir,
     items,
   };
 }
@@ -425,12 +428,20 @@ async function repairFfmpeg(logs: string[]): Promise<void> {
     fs.mkdirSync(targetDir, { recursive: true });
     const zipPath = path.join(config.tempDir, `ffmpeg-portable-${Date.now()}.zip`);
     const extractDir = path.join(config.tempDir, `ffmpeg-extract-${Date.now()}`);
-    const url = 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip';
+    const url =
+      'https://github.com/GyanD/codexffmpeg/releases/download/7.1.1/ffmpeg-7.1.1-full_build.zip';
+    const expectedSha256 = 'd760e1b3574402ed18b4865851f87d87e73965a982e6453212df8621fed1c508';
     const resp = await fetch(url, { signal: AbortSignal.timeout(180_000) });
     if (!resp.ok) {
       throw new Error(`下载 FFmpeg 便携包失败：HTTP ${resp.status}`);
     }
     const buf = Buffer.from(await resp.arrayBuffer());
+    const actualSha256 = crypto.createHash('sha256').update(buf).digest('hex');
+    if (actualSha256 !== expectedSha256) {
+      throw new Error(
+        `FFmpeg 安装包校验失败（SHA-256 不匹配，期望 ${expectedSha256}，实际 ${actualSha256}），已拒绝安装。`,
+      );
+    }
     fs.writeFileSync(zipPath, buf);
     fs.mkdirSync(extractDir, { recursive: true });
     await execFileAsync(

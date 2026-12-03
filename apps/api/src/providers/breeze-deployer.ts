@@ -842,12 +842,12 @@ function buildFilteredRequirements(): string[] {
   const baseDeps = [
     'qwen-tts==0.1.1',
     'transformers==4.57.3',
-    'huggingface-hub>=0.34',
-    'numpy>=2.0',
-    'soundfile>=0.13',
-    'fastapi>=0.115',
-    'uvicorn>=0.30',
-    'python-multipart>=0.0.18',
+    'huggingface-hub==0.34.0',
+    'numpy==2.2.6',
+    'soundfile==0.13.1',
+    'fastapi==0.115.12',
+    'uvicorn==0.34.2',
+    'python-multipart==0.0.20',
   ];
   if (!fs.existsSync(reqFile)) return baseDeps;
   const lines = fs
@@ -855,10 +855,23 @@ function buildFilteredRequirements(): string[] {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter((l) => l && !l.startsWith('#'));
-  const filtered = lines.filter((l) => {
-    const pkg = l.split(/[<>=!~;\s]/)[0]?.toLowerCase();
-    return pkg && !['torch', 'torchaudio', 'pytest', 'ruff'].includes(pkg);
-  });
+  const pins: Record<string, string> = {
+    'huggingface-hub': 'huggingface-hub==0.34.0',
+    numpy: 'numpy==2.2.6',
+    soundfile: 'soundfile==0.13.1',
+    fastapi: 'fastapi==0.115.12',
+    uvicorn: 'uvicorn==0.34.2',
+    'python-multipart': 'python-multipart==0.0.20',
+  };
+  const filtered = lines
+    .filter((l) => {
+      const pkg = l.split(/[<>=!~;\s]/)[0]?.toLowerCase();
+      return pkg && !['torch', 'torchaudio', 'pytest', 'ruff'].includes(pkg);
+    })
+    .map((l) => {
+      const pkg = l.split(/[<>=!~;\s]/)[0]?.toLowerCase() || '';
+      return pins[pkg] || l;
+    });
   return filtered.length > 0 ? filtered : baseDeps;
 }
 

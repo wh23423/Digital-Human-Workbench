@@ -50,6 +50,38 @@ function writeMessage(obj) {
   process.stdout.write(`${JSON.stringify(obj)}\n`);
 }
 
+function writeLog(line) {
+  process.stderr.write(`${line}\n`);
+}
+
+function jsonRpcError(id, message) {
+  writeMessage({
+    jsonrpc: '2.0',
+    id: id ?? null,
+    error: { code: -32001, message },
+  });
+}
+
+function emitUpstreamPayload(rawText, payload, status) {
+  let parsed;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    writeLog(`[mcp-stdio] HTTP ${status} 返回了无法解析的内容：${rawText}`);
+    jsonRpcError(Array.isArray(payload) ? null : payload?.id, '工作台返回了无法解析的响应。');
+    return;
+  }
+  if (parsed && typeof parsed === 'object' && parsed.jsonrpc === '2.0') {
+    writeMessage(parsed);
+    return;
+  }
+  writeLog(`[mcp-stdio] HTTP ${status} 不是 JSON-RPC：${rawText}`);
+  jsonRpcError(
+    Array.isArray(payload) ? null : payload?.id,
+    status === 401 ? '本地鉴权失败。' : '工作台返回了非协议响应。',
+  );
+}
+
 let queue = Promise.resolve();
 
 rl.on('line', (line) => {
@@ -103,32 +135,25 @@ rl.on('line', (line) => {
       if (contentType.includes('text/event-stream')) {
         for (const chunk of rawText.split(/\r?\n/)) {
           const dataLine = chunk.trim();
-          if (dataLine.startsWith('data:')) {
-            const jsonStr = dataLine.slice(5).trim();
-            if (jsonStr) {
-              process.stdout.write(`${jsonStr}\n`);
-            }
-          }
+          if (!dataLine.startsWith('data:')) continue;
+          const jsonStr = dataLine.slice(5).trim();
+          if (!jsonStr) continue;
+          emitUpstreamPayload(jsonStr, payload, resp.status);
         }
         return;
       }
 
-      const parsed = JSON.parse(rawText);
-      writeMessage(parsed);
+      emitUpstreamPayload(rawText, payload, resp.status);
     } catch (err) {
       const isNotification =
         !Array.isArray(payload) && payload && payload.id === undefined;
+      const detail = err instanceof Error ? err.message : String(err);
+      writeLog(`[mcp-stdio] ${detail}`);
       if (!isNotification) {
-        writeMessage({
-          jsonrpc: '2.0',
-          id: Array.isArray(payload) ? null : (payload?.id ?? null),
-          error: {
-            code: -32000,
-            message: `Workbench MCP endpoint (${endpointUrl}) unreachable: ${
-              err instanceof Error ? err.message : String(err)
-            }`,
-          },
-        });
+        jsonRpcError(
+          Array.isArray(payload) ? null : payload?.id,
+          '连接工作台失败，请确认服务已启动。',
+        );
       }
     }
   });

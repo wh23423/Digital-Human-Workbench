@@ -13,6 +13,17 @@ import type {
   Timeline,
 } from '@dh/shared';
 import {
+  DEFAULT_UPLOAD_KIND,
+  describeAvatarOutcome,
+  generationBlockedByPreflight,
+  heygenConfiguredForChannel,
+  isGenerateShortcut,
+  isSaveShortcut,
+  paidGenerationConfirmText,
+  paidGenerationNeedsConfirm,
+} from '@dh/shared';
+import {
+  AssetUploadError,
   type AssetWithPreview,
   type AvatarClipsProgress,
   type BreezeDeployState,
@@ -21,6 +32,7 @@ import {
   type ProjectOutputsResponse,
   type SystemMetrics,
   buildStorageDownloadHref,
+  createAvatarProfile,
   createDemoAssets,
   createNarration,
   createProject,
@@ -33,6 +45,7 @@ import {
   getBreezeDeployStatus,
   getBreezeStatus,
   getEnvDoctorCheck,
+  getHealth,
   getHeyGenPreflight,
   getHeyGenStatus,
   getJobDownload,
@@ -50,6 +63,8 @@ import {
   subscribeSystemMetricsStream,
   unloadBreezeVram,
   updateDraft,
+  retryAssetUpload,
+  technicalApiDetail,
   uploadAssetFile,
 } from './api.js';
 import {
@@ -79,7 +94,7 @@ import { VideoPreviewStudio } from './components/VideoPreviewStudio.js';
 
 const ASSET_KIND_LABELS: Record<AssetKind, string> = {
   portrait: '形象图/视频',
-  broll: '录屏/空镜',
+  broll: '录屏/产品演示',
   image: '图片素材',
   audio: '参考人声',
   music: '背景配乐',
@@ -219,7 +234,7 @@ const OFFICIAL_EXAMPLES = [
     label: '工作台口播 · 自然带笑',
     mode: 'design' as VoiceMode,
     instruction: '一位温柔自信的年轻女性，声音清晰，语气亲切，表达轻快而富有感染力。',
-    text: '[笑] 欢迎使用本机数字人工作台，现在由 Breeze TTS 2 在本地显卡为您实时合成语音，并同步生成 1080P 竖屏成片。',
+    text: '[笑] 欢迎使用数字人工作台。这一段示例用来试听当前语音，并生成竖屏成片。',
     cfgScale: 3.5,
     temperature: 0.9,
     depthTemperature: 0.9,
@@ -241,7 +256,7 @@ const OFFICIAL_EXAMPLES = [
 const VOCAL_EVENTS_ZH = [
   { label: '[笑]', value: '[笑]', title: '中文轻笑/笑声（官方建议置于句首或停顿处，后接空格）' },
   { label: '[叹气]', value: '[叹气]', title: '中文叹气声' },
-  { label: '[清嗓子]', value: '[清嗓子]', title: '中文清嗓子声' },
+  { label: '[清嗓]', value: '[清嗓]', title: '中文清嗓声' },
   { label: '[咳嗽]', value: '[咳嗽]', title: '中文咳嗽声' },
 ];
 
@@ -436,7 +451,15 @@ const IconReset: React.FC = () => (
 );
 
 export const App: React.FC = () => {
+  const projectHydratedRef = useRef(false);
   const [projectId, setProjectId] = useState('proj_default');
+  const [workerOnline, setWorkerOnline] = useState(false);
+  const [onboardingDismissed, setOnboardingDismissed] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    return window.localStorage.getItem('dhw:onboardingDismissed') === '1';
+  });
+  const [draftConflict, setDraftConflict] = useState<string | null>(null);
+  const [demoNotice, setDemoNotice] = useState<string | null>(null);
   const [projects, setProjects] = useState<Array<{ id: string; name: string }>>([]);
   const [assets, setAssets] = useState<AssetWithPreview[]>([]);
   const [assetsExpanded, setAssetsExpanded] = useState(false);
@@ -453,9 +476,15 @@ export const App: React.FC = () => {
   const avatarPollRef = useRef<number | null>(null);
   const avatarTimerRef = useRef<number | null>(null);
   const [copiedAssetId, setCopiedAssetId] = useState<string | null>(null);
-  const [uploadKind, setUploadKind] = useState<AssetKind>('portrait');
+  const [uploadKind, setUploadKind] = useState<AssetKind>(DEFAULT_UPLOAD_KIND);
+  const [retryFiles, setRetryFiles] = useState<Record<string, File>>({});
+  const [allowLocalFallback, setAllowLocalFallback] = useState(() => {
+    if (typeof window === 'undefined') return true;
+    return window.localStorage.getItem('dhw:allowLocalFallback') !== '0';
+  });
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [errorDetail, setErrorDetail] = useState<string | null>(null);
   const [agentOpen, setAgentOpen] = useState(false);
   const [agentRunning, setAgentRunning] = useState(false);
   const [heygenOpen, setHeygenOpen] = useState(false);
@@ -466,7 +495,7 @@ export const App: React.FC = () => {
   const [envDoctorOpen, setEnvDoctorOpen] = useState(false);
   const [envDoctorReport, setEnvDoctorReport] = useState<EnvDoctorReport | null>(null);
   const [perfExpanded, setPerfExpanded] = useState(false);
-  const [prepExpanded, setPrepExpanded] = useState(false);
+  const [prepExpanded, setPrepExpanded] = useState(true);
   const [showEnVocalTags, setShowEnVocalTags] = useState(false);
   const [breezeDeployState, setBreezeDeployState] = useState<BreezeDeployState | null>(null);
   const [breezeCloudStatus, setBreezeCloudStatus] =
@@ -533,7 +562,7 @@ export const App: React.FC = () => {
   const [showAdvancedParams, setShowAdvancedParams] = useState(false);
   const [showOfficialGuide, setShowOfficialGuide] = useState(false);
   const [narrationText, setNarrationText] = useState(
-    '[笑] 欢迎使用数字人工作台，现在默认由 Breeze TTS 2 云端为您实时合成自然人声，并同步生成 1080P 竖屏成片。',
+    '[笑] 欢迎使用数字人工作台。这一段示例用来试听当前语音，并生成竖屏成片。',
   );
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [selectedAudioId, setSelectedAudioId] = useState('');
@@ -685,7 +714,32 @@ export const App: React.FC = () => {
     setAssets(res.assets);
     handleProfilesChanged(profRes.profiles);
     if (outRes) setOutputs(outRes);
+    setNarrationInfo((prev) => {
+      if (!prev) return prev;
+      const match = res.assets.find((asset) => asset.id === prev.narrationAssetId);
+      if (!match?.previewUrl || match.previewUrl === prev.audioUrl) return prev;
+      return { ...prev, audioUrl: match.previewUrl };
+    });
   };
+
+  useEffect(() => {
+    let cancelled = false;
+    const tick = () => {
+      getHealth()
+        .then((health) => {
+          if (!cancelled) setWorkerOnline(Boolean(health.workerOnline));
+        })
+        .catch(() => {
+          if (!cancelled) setWorkerOnline(false);
+        });
+    };
+    tick();
+    const timer = window.setInterval(tick, 15000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, []);
 
   const refreshBreeze = async () => {
     try {
@@ -760,10 +814,14 @@ export const App: React.FC = () => {
           setProjectId(res.projects[0].id);
         }
       })
-      .catch((e) => setError(formatApiError(e)));
+      .catch((e) => setError(formatApiError(e)))
+      .finally(() => {
+        projectHydratedRef.current = true;
+      });
   }, []);
 
   useEffect(() => {
+    if (!projectHydratedRef.current) return;
     if (typeof window !== 'undefined' && projectId) {
       try {
         window.localStorage.setItem('dhw:lastProjectId', projectId);
@@ -805,6 +863,8 @@ export const App: React.FC = () => {
     }
     setPreviewAssetId(null);
     setPreselectedAvatarImage(null);
+    setUploadKind(DEFAULT_UPLOAD_KIND);
+    setRetryFiles({});
     setSynthState(INITIAL_SYNTH_STATE);
 
     refreshAssets(projectId).catch((e) => {
@@ -967,10 +1027,26 @@ export const App: React.FC = () => {
 
   const activePortraitAsset = useMemo(() => {
     if (activeAvatarProfile) {
-      return assets.find((a) => a.id === activeAvatarProfile.primaryImageAssetId) ?? null;
+      const local = assets.find((a) => a.id === activeAvatarProfile.primaryImageAssetId);
+      if (local) return local;
+      if (activeAvatarProfile.primaryImageAssetId) {
+        return {
+          id: activeAvatarProfile.primaryImageAssetId,
+          projectId,
+          kind: 'portrait' as const,
+          name: activeAvatarProfile.name,
+          mimeType: 'image/png',
+          storageKey: '',
+          sha256: '',
+          sizeBytes: 0,
+          status: 'ready' as const,
+          createdAt: activeAvatarProfile.updatedAt || activeAvatarProfile.createdAt,
+          previewUrl: activeAvatarProfile.primaryImageUrl,
+        };
+      }
     }
     return portraitImageAssets[0] ?? assets.find((a) => a.kind === 'portrait') ?? null;
-  }, [activeAvatarProfile, assets, portraitImageAssets]);
+  }, [activeAvatarProfile, assets, portraitImageAssets, projectId]);
 
   const activeVoiceAsset = useMemo(() => {
     if (selectedVoiceAssetId) {
@@ -1228,10 +1304,57 @@ export const App: React.FC = () => {
     setError(null);
     setBusy('正在本机生成演示素材...');
     try {
-      await createDemoAssets(projectId);
+      const created = await createDemoAssets(projectId);
+      setDemoNotice(`已入库 ${created.assets.length} 个素材`);
       await refreshAssets();
     } catch (err) {
       setError(formatApiError(err));
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const reportError = (err: unknown) => {
+    setError(formatApiError(err));
+    setErrorDetail(technicalApiDetail(err) ?? null);
+  };
+
+  const heygenReadyForPaidChannel = heygenConfiguredForChannel(heygenStatus?.status);
+  const preflightBlocksGeneration = generationBlockedByPreflight({
+    channel: avatarChannel,
+    blockers: heygenPreflight?.blockers ?? [],
+    heygenConfigured: heygenReadyForPaidChannel,
+  });
+
+  const handleRetryAsset = async (asset: AssetWithPreview, file?: File) => {
+    const selected = file || retryFiles[asset.id];
+    if (!selected) {
+      setError('请重新选择同一个文件后再试。');
+      setErrorDetail(null);
+      return;
+    }
+    setError(null);
+    setErrorDetail(null);
+    setBusy('正在重新上传素材...');
+    try {
+      const uploaded = await retryAssetUpload(projectId, asset.id, selected);
+      setRetryFiles((prev) => {
+        const next = { ...prev };
+        delete next[asset.id];
+        return next;
+      });
+      if (uploaded.kind === 'portrait' || uploaded.kind === 'image') {
+        await createAvatarProfile({
+          projectId,
+          name: uploaded.name.replace(/\.[^.]+$/, '') || '数字人形象',
+          primaryImageAssetId: uploaded.id,
+          autoConfigure: false,
+          setAsDefault: true,
+        });
+      }
+      await refreshAssets();
+    } catch (err) {
+      reportError(err);
     } finally {
       setBusy(null);
     }
@@ -1244,13 +1367,27 @@ export const App: React.FC = () => {
     setBusy('正在上传并探测素材...');
     try {
       const uploaded = await uploadAssetFile(projectId, uploadKind, file);
+      setPrepExpanded(true);
+      if (uploaded.kind === 'portrait' || uploaded.kind === 'image') {
+        await createAvatarProfile({
+          projectId,
+          name: uploaded.name.replace(/\.[^.]+$/, '') || '数字人形象',
+          primaryImageAssetId: uploaded.id,
+          autoConfigure: false,
+          setAsDefault: true,
+        });
+      }
       await refreshAssets();
       if (uploaded.kind === 'audio') {
         setRefAudioAssetId(uploaded.id);
         setSelectedAudioId(uploaded.id);
       }
     } catch (err) {
-      setError(formatApiError(err));
+      if (err instanceof AssetUploadError) {
+        setRetryFiles((prev) => ({ ...prev, [err.assetId]: file }));
+        await refreshAssets();
+      }
+      reportError(err);
     } finally {
       setBusy(null);
       e.target.value = '';
@@ -1570,6 +1707,7 @@ export const App: React.FC = () => {
       const res = await generateDraft(projectId, {
         narrationAssetId: voiceId,
         portraitAssetId: activePortraitAsset?.id,
+        avatarProfileId: activeAvatarProfile?.id,
         layoutMode,
         captions:
           narrationInfo?.narrationAssetId === voiceId ? narrationInfo.captions : undefined,
@@ -1596,12 +1734,9 @@ export const App: React.FC = () => {
       return;
     }
 
-    if (
-      avatarChannel === 'heygen-direct' &&
-      heygenPreflight &&
-      heygenPreflight.blockers.length > 0
-    ) {
-      setError(`HeyGen 预检未通过：${heygenPreflight.blockers[0]}`);
+    if (preflightBlocksGeneration) {
+      setError(`HeyGen 预检未通过：${heygenPreflight?.blockers[0] || '请先处理预检阻塞项'}`);
+      setErrorDetail(null);
       return;
     }
 
@@ -1696,6 +1831,7 @@ export const App: React.FC = () => {
         portraitAssetId: activePortraitAsset.id,
         performancePrompt: activeAvatarProfile?.motionPrompt || undefined,
         channel: avatarChannel,
+        allowLocalFallback,
         ...(useHeyGenOptions
           ? { model: effectiveHeyGenModel, resolution: effectiveHeyGenResolution }
           : {}),
@@ -1711,6 +1847,14 @@ export const App: React.FC = () => {
       }
 
       const channelLabel = res.channelUsed || avatarChannel;
+      const outcome = describeAvatarOutcome({
+        fallback: res.fallback,
+        fallbackReason: res.fallbackReason,
+        degraded: res.degraded,
+        degradedReason: res.degradedReason,
+        channelUsed: channelLabel,
+        clipsGenerated: res.clipsGenerated,
+      });
       const summary =
         `[${channelLabel}] ` +
         res.generatedClips
@@ -1719,31 +1863,33 @@ export const App: React.FC = () => {
               `片段#${c.clipIndex + 1}: ${c.assetId} (${c.cached ? '缓存复用' : c.provider})`,
           )
           .join(' · ');
-      setAvatarLog(summary);
+      setAvatarLog(outcome.tone === 'warning' ? `${outcome.title}。${outcome.detail}` : summary);
 
       const finalProg = await getAvatarClipsProgress(requestId);
-      setAvatarGenProgress(
-        finalProg ?? {
+      const finishedStatus = outcome.tone === 'warning' ? 'degraded' : 'completed';
+      setAvatarGenProgress({
+        ...(finalProg ?? {
           requestId,
-          stage: 'completed',
-          progress: 100,
-          detail: `数字人口播已生成完成（${res.clipsGenerated} 段，通道：${channelLabel}），可直接在右侧或下方步骤 4 预览与下载成片。`,
           totalClips: res.clipsGenerated,
           completedClips: res.clipsGenerated,
           currentClipIndex: res.clipsGenerated,
           currentClipDurationSec: 0,
           totalAvatarDurationSec: step3Metrics.avatarTotalSec,
           billedSeconds: step3Metrics.billedSeconds,
-          channel: channelLabel,
           logs: [summary],
-          status: 'completed',
           startedAt,
-          updatedAt: Date.now(),
-        },
-      );
+        }),
+        stage: finishedStatus,
+        progress: 100,
+        detail: outcome.detail,
+        channel: channelLabel,
+        status: finishedStatus,
+        updatedAt: Date.now(),
+      });
     } catch (err) {
       const msg = formatApiError(err);
       setError(msg);
+      setErrorDetail(technicalApiDetail(err) ?? null);
       setAvatarGenProgress((prev) =>
         prev
           ? {
@@ -1827,19 +1973,39 @@ export const App: React.FC = () => {
     }
   };
 
-  const handleSaveDraftEdits = async () => {
+  const handleSaveDraftEdits = async (overwrite = false) => {
     if (!draft || !timeline) return;
     setError(null);
-    setBusy('正在校验并保存新版本...');
+    setDraftConflict(null);
+    setBusy(overwrite ? '正在覆盖保存新版本...' : '正在校验并保存新版本...');
     try {
-      const res = await updateDraft(projectId, draft.revision, timeline);
+      const res = await updateDraft(projectId, draft.revision, timeline, { overwrite });
       setDraft(res.draft);
       setTimeline(res.timeline);
       setTimelineDirty(false);
     } catch (err) {
-      setError(formatApiError(err));
+      const message = formatApiError(err);
+      if (err instanceof Error && /草稿版本冲突|409/.test(`${message}`)) {
+        setDraftConflict(message);
+      }
+      setError(message);
     } finally {
       setBusy(null);
+    }
+  };
+
+  const reloadLatestDraft = async () => {
+    setError(null);
+    setDraftConflict(null);
+    try {
+      const latest = await getLatestDraft(projectId);
+      if (latest.draft && latest.timeline) {
+        setDraft(latest.draft);
+        setTimeline(latest.timeline);
+        setTimelineDirty(false);
+      }
+    } catch (err) {
+      setError(formatApiError(err));
     }
   };
 
@@ -1977,7 +2143,7 @@ export const App: React.FC = () => {
         ready: true,
         modeLabel: '音色设计',
         voiceName: matchedPreset ? matchedPreset.label : trimmed ? '自定义声线' : '默认无指令声线',
-        subLabel: matchedPreset ? '官方精选设计预设' : trimmed ? '自然语言声线描述' : '使用 tts_plain 默认模板',
+        subLabel: matchedPreset ? '官方精选设计预设' : trimmed ? '自然语言声线描述' : '使用默认口播模板',
         detailText: trimmed || '未填写声线描述，将使用默认模板合成。',
         previewUrl: null,
       };
@@ -2066,7 +2232,7 @@ export const App: React.FC = () => {
     const text = narrationText.trim();
     const hasZhChars = /[\u4e00-\u9fff]/.test(text);
     const hasEnTags = /\((?:laughs?|sighs?|coughs?|clears throat)\)/i.test(text);
-    const hasZhTags = /\[(?:笑|轻笑|大笑|叹气|咳嗽|清嗓子)\]/.test(text);
+    const hasZhTags = /\[(?:笑|轻笑|大笑|叹气|咳嗽|清嗓(?:子)?)\]/.test(text);
     const hasAnyVocalTag = hasEnTags || hasZhTags;
 
     if (ttsEngine === 'edge-tts' && hasAnyVocalTag) {
@@ -2091,7 +2257,7 @@ export const App: React.FC = () => {
               .replace(/\(laughs?\)/gi, '[笑]')
               .replace(/\(sighs?\)/gi, '[叹气]')
               .replace(/\(coughs?\)/gi, '[咳嗽]')
-              .replace(/\(clears throat\)/gi, '[清嗓子]'),
+              .replace(/\(clears throat\)/gi, '[清嗓]'),
           ),
       };
     }
@@ -2108,7 +2274,7 @@ export const App: React.FC = () => {
               .replace(/\[笑\]/g, '(laugh)')
               .replace(/\[叹气\]/g, '(sigh)')
               .replace(/\[咳嗽\]/g, '(cough)')
-              .replace(/\[清嗓子\]/g, '(clears throat)'),
+              .replace(/\[清嗓(?:子)?\]/g, '(clears throat)'),
           ),
       };
     }
@@ -2137,7 +2303,7 @@ export const App: React.FC = () => {
         message:
           voiceMode === 'direction'
             ? '导演指令为空时将完全按所选参考声线自然朗读（CFG 自动锁定为 1.0）。'
-            : '音色指令为空时将使用官方无指令模板 (tts_plain)，CFG 会自动锁定为 1.0。',
+            : '音色指令为空时将使用官方无指令模板，CFG 会自动锁定为 1.0。',
       };
     }
 
@@ -2165,6 +2331,54 @@ export const App: React.FC = () => {
     ? `${(metrics.refreshMs / 1000).toFixed(1)}s`
     : '0.8s';
 
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (!(event.metaKey || event.ctrlKey)) return;
+      const target = event.target as HTMLElement | null;
+      const typing =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.isContentEditable);
+      if (isSaveShortcut(event)) {
+        event.preventDefault();
+        void handleSaveDraftEdits();
+      }
+      if (isGenerateShortcut(event) && !typing) {
+        event.preventDefault();
+        if (preflightBlocksGeneration || !activeVoiceAsset || !activePortraitAsset) {
+          setError(
+            preflightBlocksGeneration
+              ? `HeyGen 预检未通过：${heygenPreflight?.blockers[0] || '请先处理预检阻塞项'}`
+              : !activeVoiceAsset
+                ? '请先完成口播语音，再生成数字人。'
+                : '请先选择数字人形象，再生成。',
+          );
+          setErrorDetail(null);
+          return;
+        }
+        if (
+          paidGenerationNeedsConfirm({
+            channel: avatarChannel,
+            heygenConfigured: heygenReadyForPaidChannel,
+          })
+        ) {
+          const ok = window.confirm(
+            paidGenerationConfirmText({
+              channel: avatarChannel,
+              estimatedCredits: step3Metrics.estimatedCredits,
+              estimatedUsd: step3Metrics.estimatedUsd,
+            }),
+          );
+          if (!ok) return;
+        }
+        void handleGenerateAvatarClips();
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  });
+
   return (
     <>
       <div className="ambient-canvas" aria-hidden="true">
@@ -2180,7 +2394,7 @@ export const App: React.FC = () => {
             <div className="brand-mark">DH</div>
             <div>
               <h1>数字人工作台 · 语音与视频创作端</h1>
-              <div className="muted">Breeze TTS 2 云端优先 (支持一键本地部署) + HeyGen + MCP</div>
+              <div className="muted">Breeze TTS 2 云端优先（支持一键本地部署）+ HeyGen + MCP</div>
             </div>
           </div>
 
@@ -2420,12 +2634,42 @@ export const App: React.FC = () => {
                 data-testid="global-error-banner"
               >
                 <span>错误：{error}</span>
+                {errorDetail ? (
+                  <details className="error-tech-detail">
+                    <summary>技术详情</summary>
+                    <pre>{errorDetail}</pre>
+                  </details>
+                ) : null}
                 <button
                   type="button"
                   className="btn-ghost btn-sm"
-                  onClick={() => setError(null)}
+                  onClick={() => {
+                    setError(null);
+                    setErrorDetail(null);
+                  }}
                 >
                   关闭
+                </button>
+              </div>
+            ) : null}
+            {demoNotice ? (
+              <div className="glass-card" role="status" data-testid="demo-assets-notice">
+                {demoNotice}
+              </div>
+            ) : null}
+            {!onboardingDismissed ? (
+              <div className="glass-card" data-testid="onboarding-banner">
+                <strong>第一次使用可以按这四步走：</strong>
+                <span> 1 上传形象图（会自动建成数字人形象） · 2 合成口播 · 3 生成数字人 · 4 导出成片。快捷键：Ctrl/Cmd+S 保存草稿，Ctrl/Cmd+Enter 生成。</span>
+                <button
+                  type="button"
+                  className="btn-ghost btn-sm"
+                  onClick={() => {
+                    window.localStorage.setItem('dhw:onboardingDismissed', '1');
+                    setOnboardingDismissed(true);
+                  }}
+                >
+                  知道了
                 </button>
               </div>
             ) : null}
@@ -2455,16 +2699,14 @@ export const App: React.FC = () => {
                 type="button"
                 className="btn-glass btn-sm"
                 data-testid="toggle-prep-panel"
-                aria-expanded={prepExpanded || (avatarProfiles.length === 0 && assets.length === 0)}
+                aria-expanded={prepExpanded}
                 onClick={() => setPrepExpanded((v) => !v)}
               >
-                {prepExpanded || (avatarProfiles.length === 0 && assets.length === 0)
-                  ? '收起形象与素材'
-                  : '展开管理形象与素材'}
+                {prepExpanded ? '收起形象与素材' : '展开管理形象与素材'}
               </button>
             </div>
 
-            {prepExpanded || (avatarProfiles.length === 0 && assets.length === 0) ? (
+            {prepExpanded ? (
               <>
             {/* Avatar Profile Studio (Local Archive + Agent Auto-Configure) */}
             <AvatarStudioPanel
@@ -2511,11 +2753,11 @@ export const App: React.FC = () => {
                     value={uploadKind}
                     onChange={(e) => setUploadKind(e.target.value as AssetKind)}
                   >
-                    <option value="portrait">竖屏形象图/视频 (portrait)</option>
-                    <option value="broll">录屏/产品演示 (broll)</option>
-                    <option value="image">图片素材 (image)</option>
-                    <option value="audio">人声/参考音频 (audio)</option>
-                    <option value="music">背景配乐 (music)</option>
+                    <option value="portrait">竖屏形象图或视频</option>
+                    <option value="broll">录屏或产品演示</option>
+                    <option value="image">图片素材</option>
+                    <option value="audio">人声或参考音频</option>
+                    <option value="music">背景配乐</option>
                   </select>
                   <label className="btn-glow file-label">
                     <IconUpload />
@@ -2595,20 +2837,20 @@ export const App: React.FC = () => {
                     <div className="asset-preview-head">
                       <strong title={previewAsset.name}>{previewAsset.name}</strong>
                       <span className="asset-kind-tag">
-                        {ASSET_KIND_LABELS[previewAsset.kind]} ({previewAsset.kind})
+                        {ASSET_KIND_LABELS[previewAsset.kind]}
                       </span>
                     </div>
                     <div className="asset-preview-meta">
                       <span>ID: <code>{previewAsset.id}</code></span>
-                      <span>类型: {previewAsset.mimeType}</span>
+                      <span>类型：{previewAsset.mimeType}</span>
                       {previewAsset.width && previewAsset.height ? (
-                        <span>分辨率: {previewAsset.width}×{previewAsset.height}</span>
+                        <span>分辨率：{previewAsset.width}×{previewAsset.height}</span>
                       ) : null}
                       {previewAsset.durationMs ? (
-                        <span>时长: {(previewAsset.durationMs / 1000).toFixed(2)}s</span>
+                        <span>时长：{(previewAsset.durationMs / 1000).toFixed(2)} 秒</span>
                       ) : null}
                       {previewAsset.sizeBytes ? (
-                        <span>大小: {(previewAsset.sizeBytes / 1024 / 1024).toFixed(2)} MB</span>
+                        <span>大小：{(previewAsset.sizeBytes / 1024 / 1024).toFixed(2)} MB</span>
                       ) : null}
                     </div>
                     <div className="asset-preview-actions">
@@ -2630,7 +2872,7 @@ export const App: React.FC = () => {
                           setTimeout(() => setCopiedAssetId(null), 1500);
                         }}
                       >
-                        {copiedAssetId === previewAsset.id ? '已复制 ID' : '复制 Asset ID'}
+                        {copiedAssetId === previewAsset.id ? '已复制编号' : '复制素材编号'}
                       </button>
                       {previewAsset.previewUrl ? (
                         <a
@@ -2662,6 +2904,52 @@ export const App: React.FC = () => {
                 </div>
               ) : null}
 
+              {assets.some((asset) => asset.status === 'pending' || asset.status === 'failed') ? (
+                <div className="diag-strip" data-testid="stale-assets">
+                  {assets
+                    .filter((asset) => asset.status === 'pending' || asset.status === 'failed')
+                    .map((asset) => (
+                      <div key={asset.id} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+                        <span>
+                          {asset.name} · {asset.status === 'pending' ? '上传未完成' : '入库失败'}
+                        </span>
+                        {asset.status === 'failed' ? (
+                          retryFiles[asset.id] ? (
+                            <button
+                              type="button"
+                              className="btn-glow btn-xs"
+                              data-testid="retry-asset-upload"
+                              disabled={Boolean(busy)}
+                              onClick={() => void handleRetryAsset(asset)}
+                            >
+                              重试
+                            </button>
+                          ) : (
+                            <label className="btn-glow btn-xs" data-testid="retry-asset-upload">
+                              重试
+                              <input
+                                type="file"
+                                hidden
+                                onChange={(event) => {
+                                  const picked = event.target.files?.[0];
+                                  event.target.value = '';
+                                  if (picked) void handleRetryAsset(asset, picked);
+                                }}
+                              />
+                            </label>
+                          )
+                        ) : null}
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          onClick={() => handleDeleteAsset(asset)}
+                        >
+                          清理
+                        </button>
+                      </div>
+                    ))}
+                </div>
+              ) : null}
               <div className={`asset-grid-wrap ${assetsExpanded ? 'expanded' : ''}`}>
                 {filteredAssets.length === 0 ? (
                   <div className="avatar-empty-state">
@@ -2758,7 +3046,7 @@ export const App: React.FC = () => {
                       <span
                         className={`dot ${breezeCloudStatus?.readyToGenerate ? 'online' : 'offline'}`}
                       />
-                      Breeze 云端工作台 (默认 · 免独显)
+                      Breeze 云端工作台（默认 · 免独显）
                     </button>
                     <button
                       type="button"
@@ -3125,13 +3413,13 @@ export const App: React.FC = () => {
                           </select>
                           <label className="btn-glass file-label">
                             <IconUpload />
-                            上传参考音
+                            上传参考音频
                             <input type="file" accept="audio/*" onChange={handleUploadRefAudio} />
                           </label>
                         </div>
                       </div>
                       <div className="param-cell">
-                        <span>参考音频逐字稿 (refText，必填)</span>
+                        <span>参考音频逐字稿（必填）</span>
                         <input
                           className="glass-input"
                           value={refText}
@@ -3686,7 +3974,7 @@ export const App: React.FC = () => {
                           <div className="guide-grid">
                             <div className="guide-item">
                               <strong>笑声与副语言规范</strong>
-                              中文用方括号 <code>[笑]</code> <code>[叹气]</code> <code>[清嗓子]</code> <code>[咳嗽]</code>；英文用圆括号 <code>(laugh)</code> <code>(sigh)</code>。放句首或停顿处并加空格，CFG 保持 3.5–4.0、Temp 0.90 最自然；若某次笑声不够自然，点种子骰子换 Seed 即可。
+                              中文用方括号 <code>[笑]</code> <code>[叹气]</code> <code>[清嗓]</code> <code>[咳嗽]</code>；英文用圆括号 <code>(laugh)</code> <code>(sigh)</code>。放句首或停顿处并加空格，CFG 保持 3.5–4.0、Temp 0.90 最自然；若某次笑声不够自然，点种子骰子换 Seed 即可。
                             </div>
                             <div className="guide-item">
                               <strong>三大模式 CFG 规则</strong>
@@ -3896,7 +4184,7 @@ export const App: React.FC = () => {
                     }
                   >
                     <option value="full-avatar">全程数字人连贯口播（1 条完整视频）</option>
-                    <option value="with-broll">头尾口播 + 中间插播录屏 (B-roll)</option>
+                    <option value="with-broll">头尾口播 + 中间插播录屏</option>
                   </select>
                 </label>
 
@@ -3910,12 +4198,32 @@ export const App: React.FC = () => {
                     value={avatarChannel}
                     onChange={(e) => setAvatarChannel(e.target.value as AvatarChannel)}
                   >
-                    <option value="auto">自动 (auto · 优先 HeyGen，失败兜底本机)</option>
+                    <option value="auto">自动（优先 HeyGen，可按下方开关决定是否降级到本机）</option>
                     <option value="heygen-direct">HeyGen Direct v3（直连，失败直接报错）</option>
                     <option value="fal-heygen">Fal HeyGen（云端网关）</option>
                     <option value="local-ffmpeg">本机 FFmpeg（离线兜底）</option>
                   </select>
                 </label>
+                {avatarChannel === 'auto' ? (
+                  <label className="heygen-channel-field">
+                    <span className="muted">自动降级</span>
+                    <input
+                      type="checkbox"
+                      data-testid="allow-local-fallback"
+                      checked={allowLocalFallback}
+                      onChange={(e) => {
+                        const next = e.target.checked;
+                        setAllowLocalFallback(next);
+                        try {
+                          window.localStorage.setItem('dhw:allowLocalFallback', next ? '1' : '0');
+                        } catch {
+                          // ignore storage failures
+                        }
+                      }}
+                    />
+                    <span className="muted">HeyGen 失败时改用本机静帧，并明确提示原因</span>
+                  </label>
+                ) : null}
 
                 {avatarChannel === 'auto' || avatarChannel === 'heygen-direct' ? (
                   <>
@@ -3984,15 +4292,18 @@ export const App: React.FC = () => {
                       Boolean(busy) ||
                       !activeVoiceAsset ||
                       !activePortraitAsset ||
-                      (avatarChannel === 'heygen-direct' &&
-                        Boolean(heygenPreflight && heygenPreflight.blockers.length > 0))
+                      preflightBlocksGeneration
                     }
                     title={
-                      avatarChannel === 'heygen-direct' &&
-                      heygenPreflight &&
-                      heygenPreflight.blockers.length > 0
-                        ? heygenPreflight.blockers[0]
-                        : undefined
+                      busy
+                        ? busy
+                        : !activeVoiceAsset
+                          ? '请先完成步骤 2 的口播语音'
+                          : !activePortraitAsset
+                            ? '请先上传人像，或选择一个数字人形象'
+                            : preflightBlocksGeneration
+                              ? heygenPreflight?.blockers[0] || 'HeyGen 预检未通过'
+                              : '使用当前形象和口播生成数字人视频'
                     }
                     onClick={handleGenerateAvatarClips}
                   >
@@ -4005,17 +4316,43 @@ export const App: React.FC = () => {
                       ? `生成中 ${avatarGenProgress.progress}%...`
                       : '一键生成数字人口播'}
                   </button>
+                  {!activeVoiceAsset || !activePortraitAsset ? (
+                    <p className="muted" data-testid="generate-disabled-reason">
+                      {!activeVoiceAsset
+                        ? '生成按钮已禁用：还没有可用的口播语音。'
+                        : '生成按钮已禁用：还没有可用的数字人形象。上传图片后会自动建档，也可以选择其他项目里的形象直接复用。'}
+                    </p>
+                  ) : activeAvatarProfile && activeAvatarProfile.projectId !== projectId ? (
+                    <p className="muted" data-testid="cross-project-avatar-hint">
+                      当前形象来自其他项目，生成时会自动复制到本项目，不用重新上传。
+                    </p>
+                  ) : null}
                 </div>
 
                 <button
                   type="button"
                   className={timelineDirty ? 'btn-glow' : 'btn-glass'}
                   disabled={Boolean(busy) || !draft || !timeline}
-                  onClick={handleSaveDraftEdits}
+                  onClick={() => void handleSaveDraftEdits()}
                 >
                   {timelineDirty ? <span className="dirty-dot" aria-hidden="true" /> : null}
                   保存字幕与配乐微调
                 </button>
+                {draftConflict ? (
+                  <div className="diag-strip" data-testid="draft-conflict-actions">
+                    <span>{draftConflict}</span>
+                    <button type="button" className="btn-glass btn-xs" onClick={() => void reloadLatestDraft()}>
+                      重新加载
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-glow btn-xs"
+                      onClick={() => void handleSaveDraftEdits(true)}
+                    >
+                      覆盖保存
+                    </button>
+                  </div>
+                ) : null}
               </div>
 
               {/* Duration Breakdown & Accurate Cost Forecast */}
@@ -4082,7 +4419,7 @@ export const App: React.FC = () => {
                         {step3Metrics.walletUsd !== null
                           ? `余额 $${step3Metrics.walletUsd.toFixed(2)} → 余 $${Math.max(0, step3Metrics.remainingUsd ?? 0).toFixed(2)}`
                           : heygenPreflight
-                            ? `状态: ${heygenPreflight.status}`
+                            ? `状态：${heygenPreflight.status}`
                             : '未查询余额'}
                       </span>
                     </div>
@@ -4145,6 +4482,7 @@ export const App: React.FC = () => {
               {avatarGenProgress ? (
                 <div
                   className={`avatar-progress-panel status-${avatarGenProgress.status}`}
+                  data-testid="avatar-progress-panel"
                   role="status"
                   aria-live="polite"
                 >
@@ -4161,10 +4499,12 @@ export const App: React.FC = () => {
                       />
                       <strong>
                         {avatarGenProgress.status === 'running'
-                          ? `正在生成数字人口播（第 ${Math.max(1, avatarGenProgress.currentClipIndex)}/${Math.max(1, avatarGenProgress.totalClips)} 段）`
-                          : avatarGenProgress.status === 'completed'
-                            ? '数字人口播生成完成'
-                            : '数字人口播生成失败'}
+                          ? `正在生成数字人口播（第 ${Math.max(1, avatarGenProgress.currentClipIndex)}/${Math.max(1, avatarGenProgress.totalClips)} 段 · ${avatarGenProgress.stage}）`
+                          : avatarGenProgress.status === 'degraded'
+                            ? '已改用本机静帧，不是云端成片'
+                            : avatarGenProgress.status === 'completed'
+                              ? '数字人口播已生成'
+                              : '数字人口播生成失败'}
                       </strong>
                     </div>
                     <div className="avatar-progress-stats">
@@ -4186,7 +4526,8 @@ export const App: React.FC = () => {
                     />
                   </div>
                   <div className="avatar-progress-detail">{avatarGenProgress.detail}</div>
-                  {avatarGenProgress.status === 'completed' ? (
+                  {avatarGenProgress.status === 'completed' ||
+                  avatarGenProgress.status === 'degraded' ? (
                     <div className="avatar-progress-actions">
                       <button
                         type="button"
@@ -4250,7 +4591,36 @@ export const App: React.FC = () => {
                         />
                       </label>
                     ) : null}
+                    <button
+                      type="button"
+                      className="btn-glass btn-xs"
+                      data-testid="add-caption"
+                      onClick={() => {
+                        const fps = timeline.canvas.fps || 30;
+                        const duration = timeline.durationInFrames;
+                        const preferred = timeline.captions.at(-1)?.endFrame ?? 0;
+                        const start = Math.max(0, Math.min(preferred, Math.max(0, duration - 2)));
+                        const endFrame = Math.max(start + 1, Math.min(duration, start + fps * 2));
+                        if (endFrame > duration || endFrame <= start) {
+                          setError('当前成片时长不够，无法再添加字幕。');
+                          return;
+                        }
+                        setTimelineDirty(true);
+                        setTimeline({
+                          ...timeline,
+                          captions: [
+                            ...timeline.captions,
+                            { text: '新字幕', startFrame: start, endFrame },
+                          ],
+                        });
+                      }}
+                    >
+                      添加字幕
+                    </button>
                   </div>
+                  {timeline.captions.length === 0 ? (
+                    <p className="muted">当前没有字幕，点击「添加字幕」插入一句。</p>
+                  ) : null}
                   {timeline.captions.map((cap, idx) => (
                     <div key={idx} className="caption-row">
                       <span className="muted">
@@ -4294,6 +4664,7 @@ export const App: React.FC = () => {
               renderJob={renderJob}
               renderDownloadUrl={renderDownloadUrl}
               renderError={renderError}
+              workerOnline={workerOnline}
               onSubmitRender={() => void handleSubmitFinalRender()}
               onRefresh={() => refreshOutputs(projectId)}
               onOpenOutputsCenter={() => openOutputsCenter('renders')}

@@ -36,7 +36,7 @@ const completeBodySchema = z.object({
   sizeBytes: z.number().int().nonnegative(),
   videoCodec: z.string().trim().min(1).max(64),
   audioCodec: z.string().trim().min(1).max(64),
-  sha256: z.string().trim().regex(/^[a-f0-9]{64}$/i).optional(),
+  sha256: z.string().trim().regex(/^[a-f0-9]{64}$/i),
 });
 
 const RENDER_LEASE_MS =
@@ -135,34 +135,63 @@ internalRouter.post('/render-jobs/claim', (req, res) => {
   db.exec('BEGIN IMMEDIATE');
   try {
     // Reclaim expired leases
+    const maxStallReclaims = Math.max(
+      1,
+      Number(process.env.RENDER_MAX_STALL_RECLAIMS || 8),
+    );
     const expired = db
       .prepare(
-        `SELECT id, attempt, max_attempts FROM jobs
+        `SELECT id, attempt, max_attempts, stall_reclaims FROM jobs
          WHERE type = 'render' AND status = 'running' AND lease_expires_at < ?`,
       )
-      .all(nowIso) as Array<{ id: string; attempt: number; max_attempts: number }>;
+      .all(nowIso) as Array<{
+      id: string;
+      attempt: number;
+      max_attempts: number;
+      stall_reclaims: number;
+    }>;
 
     for (const job of expired) {
       db.prepare(
         `UPDATE render_attempts
-         SET status = 'expired', finished_at = ?, error_code = 'LEASE_EXPIRED'
+         SET status = 'expired', finished_at = ?, error_code = 'LEASE_EXPIRED',
+             error_message = ?
          WHERE job_id = ? AND attempt = ? AND status = 'running'`,
-      ).run(nowIso, job.id, job.attempt);
+      ).run(nowIso, '渲染租约过期，本次不计入失败次数', job.id, job.attempt);
 
-      if (job.attempt < job.max_attempts) {
+      // D-02: a stalled/expired lease is not a failed render. Roll the attempt
+      // counter back and count stalls separately so sleep or a slow machine
+      // does not burn max_attempts. A hard cap still stops a dead worker.
+      const stalls = Number(job.stall_reclaims || 0) + 1;
+      if (stalls <= maxStallReclaims) {
+        const rolledAttempt = Math.max(0, Number(job.attempt || 1) - 1);
         db.prepare(
           `UPDATE jobs
-           SET status = 'queued', stage = 'requeued', lease_token = NULL,
-               lease_expires_at = NULL, worker_id = NULL, updated_at = ?
+           SET status = 'queued', stage = 'requeued', attempt = ?, stall_reclaims = ?,
+               lease_token = NULL, lease_expires_at = NULL, worker_id = NULL,
+               error_code = 'LEASE_EXPIRED',
+               error_message = ?, updated_at = ?
            WHERE id = ?`,
-        ).run(nowIso, job.id);
+        ).run(
+          rolledAttempt,
+          stalls,
+          `渲染租约过期，已回收并重新排队（第 ${stalls} 次），不计入失败次数`,
+          nowIso,
+          job.id,
+        );
       } else {
         db.prepare(
           `UPDATE jobs
-           SET status = 'failed', stage = 'failed', error_code = 'LEASE_EXPIRED',
-               error_message = 'Render worker lease expired after max attempts', updated_at = ?
+           SET status = 'failed', stage = 'failed', stall_reclaims = ?,
+               error_code = 'LEASE_EXPIRED',
+               error_message = ?, updated_at = ?
            WHERE id = ?`,
-        ).run(nowIso, job.id);
+        ).run(
+          stalls,
+          `渲染租约连续过期 ${stalls} 次，已停止重试`,
+          nowIso,
+          job.id,
+        );
       }
     }
 
@@ -342,12 +371,13 @@ internalRouter.post('/render-jobs/:jobId/complete', async (req, res) => {
       });
       return;
     }
-    if (body.sha256) {
-      const actualSha = await computeFileSha256(absOutputPath);
-      if (actualSha.toLowerCase() !== body.sha256.toLowerCase()) {
-        res.status(400).json({ error: 'Uploaded render output SHA-256 mismatch' });
-        return;
-      }
+    const actualSha = await computeFileSha256(absOutputPath);
+    if (actualSha.toLowerCase() !== body.sha256.toLowerCase()) {
+      res.status(400).json({
+        code: 'OUTPUT_HASH_MISMATCH',
+        error: '渲染产物 SHA-256 与实际上传文件不一致',
+      });
+      return;
     }
 
     const resultJson = JSON.stringify({
@@ -357,6 +387,7 @@ internalRouter.post('/render-jobs/:jobId/complete', async (req, res) => {
       height: body.height,
       sizeBytes: body.sizeBytes,
       videoCodec: body.videoCodec,
+      sha256: actualSha,
       audioCodec: body.audioCodec,
     });
 
@@ -397,7 +428,15 @@ internalRouter.post('/render-jobs/:jobId/fail', (req, res) => {
     });
     return;
   }
-  const body = parsed.data as RenderFailRequest;
+  const parsedBody = parsed.data;
+  const body = {
+    workerId: parsedBody.workerId,
+    leaseToken: parsedBody.leaseToken,
+    stage: parsedBody.stage || 'failed',
+    errorCode: parsedBody.errorCode || 'WORKER_FAIL',
+    errorMessage: parsedBody.errorMessage || '渲染工作进程未提供失败原因',
+    retryable: parsedBody.retryable ?? false,
+  };
   const nowIso = new Date().toISOString();
 
   const row = db

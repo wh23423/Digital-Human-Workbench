@@ -66,7 +66,7 @@ const CLOUD_VOCAL_EVENTS_ZH = [
   { label: '轻笑', value: '[轻笑]', title: '中文轻笑标签 [轻笑]' },
   { label: '叹气', value: '[叹气]', title: '中文叹气标签 [叹气]' },
   { label: '咳嗽', value: '[咳嗽]', title: '中文咳嗽标签 [咳嗽]' },
-  { label: '清嗓', value: '[清嗓]', title: '云端规范中文清嗓标签 [清嗓]' },
+  { label: '清嗓', value: '[清嗓]', title: '中文清嗓标签' },
 ];
 
 const CLOUD_VOCAL_EVENTS_EN = [
@@ -594,7 +594,7 @@ export const BreezeCloudStudio: React.FC<BreezeCloudStudioProps> = ({
           </div>
 
           <div className="breeze-cloud-filter-bar">
-            <div className="segment-switch" role="group" aria-label="音色来源筛选">
+            <div className="segment-switch cols-3" role="group" aria-label="音色来源筛选">
               {(
                 [
                   ['default', '官方音色库'],
@@ -775,7 +775,7 @@ export const BreezeCloudStudio: React.FC<BreezeCloudStudioProps> = ({
               disabled={!manualVoiceIdInput.trim()}
               onClick={handleApplyManualVoiceId}
             >
-              应用 Voice ID
+              应用音色编号
             </button>
           </div>
         </div>
@@ -814,7 +814,7 @@ export const BreezeCloudStudio: React.FC<BreezeCloudStudioProps> = ({
 
           <div className="heygen-form-grid">
             <label className="param-cell heygen-form-span2">
-              <span>音色描述 (voice_description，3–500 字符)</span>
+              <span>音色描述（3–500 字）</span>
               <input
                 type="text"
                 className="glass-input"
@@ -1108,7 +1108,7 @@ export const BreezeCloudStudio: React.FC<BreezeCloudStudioProps> = ({
           data-testid="breeze-cloud-script-textarea"
           value={narrationText}
           onChange={(e) => onChangeNarrationText(e.target.value)}
-          placeholder="输入口播文案（单次超 1000 字符会自动按标点分片无缝拼接；中文标签 [笑]/[叹气]/[清嗓]，英文 (laughs)/(sighs)）"
+          placeholder="输入口播文案（单次超 1000 字会自动按标点分片拼接；中文标签 [笑]、[叹气]、[清嗓]，英文 (laughs)、(sighs)）"
         />
       </div>
 
@@ -1117,7 +1117,7 @@ export const BreezeCloudStudio: React.FC<BreezeCloudStudioProps> = ({
         <>
           <div className="rhythm-dock" aria-label="云端语音核心参数">
             <label className="param-cell">
-              <span>云端模型 (model_id)</span>
+              <span>云端模型</span>
               <select
                 className="glass-select"
                 data-testid="breeze-cloud-studio-model"

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -8,8 +9,46 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-const apiBase = 'http://127.0.0.1:3001';
+let apiBase = 'http://127.0.0.1:3001';
+
+function allocatePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+    server.on('error', reject);
+  });
+}
 const runtimeRoot = process.env.RUNTIME_ROOT || path.join(repoRoot, 'runtime');
+
+function resolveSmokeAuthToken() {
+  const fromEnv = (process.env.WORKBENCH_AUTH_TOKEN || process.env.API_AUTH_TOKEN || '').trim();
+  if (fromEnv) return fromEnv;
+  const secretsPath = path.join(runtimeRoot, 'data', '.secrets.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(secretsPath, 'utf8'));
+    if (typeof parsed?.apiAuthToken === 'string' && parsed.apiAuthToken.trim()) {
+      return parsed.apiAuthToken.trim();
+    }
+  } catch {
+    // The API writes this file when it starts.
+  }
+  return '';
+}
+
+let smokeAuthToken = '';
+
+function apiFetch(url, init = {}) {
+  const headers = new Headers(init.headers || {});
+  if (String(url).includes('/api/') && smokeAuthToken) {
+    if (!headers.has('Authorization')) headers.set('Authorization', `Bearer ${smokeAuthToken}`);
+    if (!headers.has('X-Workbench-Token')) headers.set('X-Workbench-Token', smokeAuthToken);
+  }
+  return fetch(url, { ...init, headers });
+}
 const tempRoot = process.env.TEMP_DIR || path.join(runtimeRoot, 'temp');
 const inputDir = path.join(tempRoot, 'smoke-inputs');
 const outputMp4 = path.join(tempRoot, 'smoke-output.mp4');
@@ -26,6 +65,9 @@ async function generateFixtures() {
   await execFileAsync('ffmpeg', [
     '-y', '-f', 'lavfi', '-i', 'color=c=#1e3a8a:s=1080x1920:d=1', '-frames:v', '1', '-update', '1', portrait,
   ]);
+  if (process.env.SMOKE_STOP_AFTER === 'upload') {
+    return { portrait, broll, recording, music };
+  }
   await execFileAsync('ffmpeg', [
     '-y', '-f', 'lavfi', '-i', 'testsrc2=size=1080x1920:rate=30:duration=12',
     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-an', broll,
@@ -42,10 +84,13 @@ async function generateFixtures() {
   return { portrait, broll, recording, music };
 }
 
-function spawnService(filter, args) {
+function spawnService(filter, args, extraEnv = {}) {
+  const unix = process.platform !== 'win32';
   const proc = spawn('pnpm', ['--filter', filter, ...args], {
     cwd: repoRoot,
-    shell: true,
+    shell: !unix,
+    detached: unix,
+    env: { ...process.env, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stdout.on('data', (d) => process.stdout.write(`[${filter}] ${d}`));
@@ -68,7 +113,7 @@ async function waitForHealth() {
 
 async function uploadAsset(projectId, kind, filePath, mimeType) {
   const name = path.basename(filePath);
-  const initResp = await fetch(`${apiBase}/api/video-projects/${projectId}/assets`, {
+  const initResp = await apiFetch(`${apiBase}/api/video-projects/${projectId}/assets`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ kind, name, mimeType }),
@@ -80,7 +125,7 @@ async function uploadAsset(projectId, kind, filePath, mimeType) {
   const putResp = await fetch(uploadUrl, { method: 'PUT', body: bytes });
   assert.equal(putResp.status, 200);
 
-  const compResp = await fetch(
+  const compResp = await apiFetch(
     `${apiBase}/api/video-projects/${projectId}/assets/${assetId}/complete`,
     { method: 'POST' },
   );
@@ -90,24 +135,56 @@ async function uploadAsset(projectId, kind, filePath, mimeType) {
   return asset;
 }
 
+function killService(proc) {
+  if (!proc?.pid) return;
+  if (process.platform === 'win32') {
+    spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+    return;
+  }
+  try {
+    process.kill(-proc.pid, 'SIGKILL');
+  } catch {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // already gone
+    }
+  }
+}
+
 async function main() {
   const fixtures = await generateFixtures();
-  const apiProc = spawnService('@dh/api', ['exec', 'tsx', 'src/index.ts']);
+  const port = process.env.SMOKE_API_PORT || String(await allocatePort());
+  apiBase = `http://127.0.0.1:${port}`;
+  const apiProc = spawnService('@dh/api', ['exec', 'tsx', 'src/index.ts'], {
+    API_PORT: String(port),
+    PUBLIC_API_BASE: apiBase,
+  });
   let workerProc = null;
 
   try {
     await waitForHealth();
+    smokeAuthToken = resolveSmokeAuthToken();
+    if (!smokeAuthToken) {
+      throw new Error(
+        '找不到本地鉴权令牌。请设置 WORKBENCH_AUTH_TOKEN，或等待 API 写入 runtime/data/.secrets.json。',
+      );
+    }
     console.log('[smoke] API is healthy');
-    workerProc = spawnService('@dh/render-worker', ['exec', 'tsx', 'src/index.ts']);
 
     const projectId = 'proj_default';
     const portrait = await uploadAsset(projectId, 'portrait', fixtures.portrait, 'image/png');
+    if (process.env.SMOKE_STOP_AFTER === 'upload') {
+      console.log(`[smoke] PASS first upload ${portrait.id}`);
+      return;
+    }
+    workerProc = spawnService('@dh/render-worker', ['exec', 'tsx', 'src/index.ts']);
     const broll = await uploadAsset(projectId, 'broll', fixtures.broll, 'video/mp4');
     const recording = await uploadAsset(projectId, 'audio', fixtures.recording, 'audio/wav');
     const music = await uploadAsset(projectId, 'music', fixtures.music, 'audio/wav');
 
     // Test TTS entry
-    const ttsResp = await fetch(`${apiBase}/api/video-projects/${projectId}/narrations`, {
+    const ttsResp = await apiFetch(`${apiBase}/api/video-projects/${projectId}/narrations`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ text: '这是第一句测试。这是第二句测试。' }),
@@ -115,7 +192,7 @@ async function main() {
     assert.equal(ttsResp.status, 201);
 
     // Test real recording entry (15s)
-    const recResp = await fetch(`${apiBase}/api/video-projects/${projectId}/narrations`, {
+    const recResp = await apiFetch(`${apiBase}/api/video-projects/${projectId}/narrations`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -127,7 +204,7 @@ async function main() {
     const recNar = await recResp.json();
 
     // Generate draft
-    const draftResp = await fetch(`${apiBase}/api/video-projects/${projectId}/drafts`, {
+    const draftResp = await apiFetch(`${apiBase}/api/video-projects/${projectId}/drafts`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -143,7 +220,7 @@ async function main() {
     console.log(`[smoke] Draft rev ${draftData.draft.revision} generated (${draftData.engine})`);
 
     // Generate avatar clips
-    const avtResp = await fetch(
+    const avtResp = await apiFetch(
       `${apiBase}/api/video-projects/${projectId}/drafts/${draftData.draft.revision}/avatar-clips`,
       { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
     );
@@ -157,7 +234,7 @@ async function main() {
     // Edit captions & verify avatar clips reused
     const editedTimeline = structuredClone(avtData.timeline);
     editedTimeline.captions[0].text = '字幕已修改，数字人口播片段应直接复用！';
-    const updResp = await fetch(
+    const updResp = await apiFetch(
       `${apiBase}/api/video-projects/${projectId}/drafts/${avtData.draft.revision}`,
       {
         method: 'PUT',
@@ -174,7 +251,7 @@ async function main() {
 
     // Submit render with Idempotency-Key & verify deduplication
     const idemKey = `smoke-${Date.now()}`;
-    const r1 = await fetch(`${apiBase}/api/video-projects/${projectId}/renders`, {
+    const r1 = await apiFetch(`${apiBase}/api/video-projects/${projectId}/renders`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idemKey },
       body: JSON.stringify({ draftRevision: updData.draft.revision }),
@@ -182,7 +259,7 @@ async function main() {
     assert.equal(r1.status, 202);
     const j1 = await r1.json();
 
-    const r2 = await fetch(`${apiBase}/api/video-projects/${projectId}/renders`, {
+    const r2 = await apiFetch(`${apiBase}/api/video-projects/${projectId}/renders`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'Idempotency-Key': idemKey },
       body: JSON.stringify({ draftRevision: updData.draft.revision }),
@@ -199,7 +276,7 @@ async function main() {
         throw new Error(`Render worker exited prematurely with code ${workerProc.exitCode}`);
       }
       await new Promise((r) => setTimeout(r, 1500));
-      const stResp = await fetch(`${apiBase}/api/video-jobs/${j1.jobId}`);
+      const stResp = await apiFetch(`${apiBase}/api/video-jobs/${j1.jobId}`);
       const stData = await stResp.json();
       finalJob = stData.job;
       if (finalJob.status === 'succeeded') break;
@@ -210,7 +287,7 @@ async function main() {
     assert.equal(finalJob?.status, 'succeeded');
 
     // Download & ffprobe verify
-    const dlResp = await fetch(`${apiBase}/api/video-jobs/${j1.jobId}/download`);
+    const dlResp = await apiFetch(`${apiBase}/api/video-jobs/${j1.jobId}/download`);
     assert.equal(dlResp.status, 200);
     const { downloadUrl } = await dlResp.json();
     const mp4Resp = await fetch(downloadUrl);
@@ -240,13 +317,7 @@ async function main() {
     );
   } finally {
     for (const p of [workerProc, apiProc]) {
-      if (p?.pid) {
-        if (process.platform === 'win32') {
-          spawn('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore' });
-        } else {
-          p.kill();
-        }
-      }
+      killService(p);
     }
     fs.rmSync(inputDir, { recursive: true, force: true });
     fs.rmSync(outputMp4, { force: true });

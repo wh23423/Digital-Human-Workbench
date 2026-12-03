@@ -86,7 +86,10 @@ export class CdpClient {
         `--user-data-dir=${this.profileDir}`,
         'about:blank',
       ],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      {
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
     );
 
     const devToolsPort = await new Promise((resolve, reject) => {
@@ -534,6 +537,16 @@ export class CdpClient {
             tk.on('exit', resolve);
             tk.on('error', resolve);
           });
+        } else {
+          try {
+            process.kill(-this.chromeProc.pid, 'SIGKILL');
+          } catch {
+            try {
+              this.chromeProc.kill('SIGKILL');
+            } catch {
+              // already gone
+            }
+          }
         }
       }
     }

@@ -515,7 +515,7 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
         tone: 'ok',
         text: isCloudEngine
           ? `已按方案 B 云端克隆出 ${res.candidates.length} 个同文案盲听版本；选定并保存后将自动删除落选的临时云端音色，不占多余槽位。`
-          : `已按 kaikou 流程克隆出 ${res.candidates.length} 个试听版本，请试听并选出最像你的一版。`,
+          : `已克隆出 ${res.candidates.length} 个试听版本，请试听并选出最像你的一版。`,
       });
     } catch (err) {
       setModalNotice({ tone: 'err', text: formatApiError(err) });

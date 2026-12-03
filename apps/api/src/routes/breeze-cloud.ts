@@ -107,6 +107,19 @@ breezeCloudRouter.put('/config', async (req, res) => {
     return;
   }
 
+  const hasField =
+    Boolean(parsed.data.apiKey) ||
+    Boolean(parsed.data.baseUrl) ||
+    Boolean(parsed.data.defaultModel) ||
+    Boolean(parsed.data.defaultVoiceId);
+  if (!hasField) {
+    res.status(400).json({
+      code: 'EMPTY_CONFIG',
+      error: '请至少提供 apiKey 或其他 Breeze 云端配置字段',
+    });
+    return;
+  }
+
   try {
     const shouldVerify = parsed.data.verify !== false;
     const hadExistingKey = hasEffectiveBreezeCloudKey();

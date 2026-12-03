@@ -7,6 +7,11 @@ import type {
   HeyGenAvatarModel,
   HeyGenResolution,
 } from '@dh/shared';
+import {
+  describeAvatarFallback,
+  heygenClipDurationSec,
+  heygenDurationBlocker,
+} from '@dh/shared';
 import { config } from '../config.js';
 import { db } from '../db.js';
 import {
@@ -19,7 +24,9 @@ import { createDownloadUrl, resolveStoragePath } from '../storage.js';
 import {
   generateHeyGenDirectAvatarClip,
   getHeyGenConfig,
+  getHeyGenPreflight,
   hasEffectiveHeyGenKey,
+  HEYGEN_USAGE_SPEC,
 } from './heygen.js';
 
 export type ResolvedAvatarChannel = Exclude<AvatarChannel, 'auto'>;
@@ -43,6 +50,12 @@ export class AvatarProviderError extends Error {
   }
 }
 
+export interface AvatarStageEvent {
+  stage: string;
+  clipProgress: number;
+  detail: string;
+}
+
 export interface AvatarClipRequest {
   projectId: string;
   portraitAsset: AssetRecord;
@@ -55,7 +68,9 @@ export interface AvatarClipRequest {
   resolution?: HeyGenResolution | string;
   performancePrompt?: string;
   heygenAssetId?: string | null;
+  allowLocalFallback?: boolean;
   onHeyGenAssetIdResolved?: (assetId: string) => void;
+  onProgress?: (event: AvatarStageEvent) => void;
 }
 
 export interface AvatarClipResult {
@@ -65,6 +80,12 @@ export interface AvatarClipResult {
   providerJobId?: string | null;
   channelUsed: ResolvedAvatarChannel;
   durationMs: number;
+  degraded?: boolean;
+  degradedFrom?: ResolvedAvatarChannel | null;
+  degradedReason?: string | null;
+  fallback?: boolean;
+  fallbackReason?: string | null;
+  fallbackCode?: string | null;
 }
 
 async function tryFalHeyGenAvatar(params: {
@@ -296,6 +317,22 @@ function findCachedClip(cacheKey: string):
     | undefined;
 }
 
+function providerFailureInput(err: unknown): {
+  status?: number;
+  code?: string;
+  message?: string;
+} {
+  if (err && typeof err === 'object') {
+    const rec = err as { statusCode?: unknown; code?: unknown; message?: unknown };
+    return {
+      status: typeof rec.statusCode === 'number' ? rec.statusCode : undefined,
+      code: typeof rec.code === 'string' ? rec.code : undefined,
+      message: typeof rec.message === 'string' ? rec.message : undefined,
+    };
+  }
+  return { message: String(err) };
+}
+
 const inFlightAvatarClips = new Map<string, Promise<AvatarClipResult>>();
 
 export async function getOrCreateAvatarClip(
@@ -319,6 +356,24 @@ export async function getOrCreateAvatarClip(
   const startSec = req.startFrame / req.fps;
   const durationSec = (req.endFrame - req.startFrame) / req.fps;
   const durationMs = Math.max(500, Math.round(durationSec * 1000));
+  const realDurationSec = heygenClipDurationSec({
+    startFrame: req.startFrame,
+    endFrame: req.endFrame,
+    fps: req.fps,
+    narrationDurationMs: req.narrationAsset.durationMs,
+  });
+  const heygenWouldRun =
+    requestedChannel === 'heygen-direct' ||
+    (requestedChannel === 'auto' && hasEffectiveHeyGenKey());
+  if (heygenWouldRun) {
+    const durationBlock = heygenDurationBlocker(
+      realDurationSec,
+      HEYGEN_USAGE_SPEC.clipDurationRangeSec,
+    );
+    if (durationBlock) {
+      throw new AvatarProviderError(422, 'HEYGEN_PREFLIGHT_BLOCKED', durationBlock, 'heygen-direct');
+    }
+  }
 
   const narrationPath = resolveStoragePath(req.narrationAsset.storageKey);
   const portraitPath = resolveStoragePath(req.portraitAsset.storageKey);
@@ -394,6 +449,10 @@ export async function getOrCreateAvatarClip(
         providerJobId: primaryCached.provider_job_id ?? null,
         channelUsed: primaryChannel,
         durationMs: primaryCached.duration_ms ?? durationMs,
+        degraded: false,
+        fallback: false,
+        fallbackReason: null,
+        fallbackCode: null,
       };
     }
 
@@ -407,19 +466,36 @@ export async function getOrCreateAvatarClip(
     }
 
     const workPromise = (async (): Promise<AvatarClipResult> => {
+      let degradedFrom: ResolvedAvatarChannel | undefined;
+      let degradedReason: string | undefined;
+      let degradedCode: string | undefined;
+      const withFallback = (
+        result: Omit<AvatarClipResult, 'fallback' | 'fallbackReason' | 'fallbackCode'>,
+      ): AvatarClipResult => {
+        const fallen = Boolean(degradedFrom);
+        return {
+          ...result,
+          degraded: fallen,
+          degradedFrom: degradedFrom ?? null,
+          degradedReason: degradedReason ?? null,
+          fallback: fallen,
+          fallbackReason: fallen ? degradedReason ?? null : null,
+          fallbackCode: fallen ? degradedCode ?? null : null,
+        };
+      };
       for (const candidate of candidates) {
         const cacheKey = makeCacheKey(candidate);
 
         const cachedRow = findCachedClip(cacheKey);
         if (cachedRow) {
-          return {
+          return withFallback({
             assetId: cachedRow.asset_id,
             cached: true,
             provider: cachedRow.provider,
             providerJobId: cachedRow.provider_job_id ?? null,
             channelUsed: candidate,
             durationMs: cachedRow.duration_ms ?? durationMs,
-          };
+          });
         }
 
         const assetId = `avt_${crypto.randomUUID().slice(0, 12)}`;
@@ -432,6 +508,19 @@ export async function getOrCreateAvatarClip(
 
         try {
           if (candidate === 'heygen-direct') {
+            const preflight = await getHeyGenPreflight({
+              durationSec,
+              model: heygenModel,
+              resolution: heygenResolution,
+            });
+            if (preflight.blockers.length > 0) {
+              throw new AvatarProviderError(
+                422,
+                'HEYGEN_PREFLIGHT_BLOCKED',
+                preflight.blockers[0],
+                'heygen-direct',
+              );
+            }
             const directRes = await generateHeyGenDirectAvatarClip({
               cacheKey,
               portraitPath,
@@ -445,6 +534,7 @@ export async function getOrCreateAvatarClip(
               motionPrompt: req.performancePrompt,
               existingImageAssetId: req.heygenAssetId ?? undefined,
               onImageAssetIdResolved: req.onHeyGenAssetIdResolved,
+              onProgress: req.onProgress,
             });
             provider = directRes.provider;
             providerJobId = directRes.providerJobId;
@@ -475,6 +565,11 @@ export async function getOrCreateAvatarClip(
             providerJobId = falRes.providerJobId ?? null;
             await normalizeAvatarVideo(outputPath, req.fps || 30);
           } else {
+            req.onProgress?.({
+              stage: 'local_render',
+              clipProgress: 45,
+              detail: '正在用本机生成静帧口播',
+            });
             await generateLocalAvatarClip({
               portraitPath,
               isVideoPortrait: req.portraitAsset.mimeType.startsWith('video/'),
@@ -487,11 +582,22 @@ export async function getOrCreateAvatarClip(
           if (fs.existsSync(outputPath)) {
             fs.rmSync(outputPath, { force: true });
           }
-          if (isExplicit || candidate === 'local-ffmpeg') {
+          const blocked =
+            err instanceof AvatarProviderError && err.code === 'HEYGEN_PREFLIGHT_BLOCKED';
+          if (
+            blocked ||
+            isExplicit ||
+            candidate === 'local-ffmpeg' ||
+            req.allowLocalFallback === false
+          ) {
             throw err;
           }
+          const failure = providerFailureInput(err);
+          degradedFrom = candidate;
+          degradedReason = describeAvatarFallback(failure);
+          degradedCode = failure.code;
           console.warn(
-            `[avatar] channel=${candidate} failed in auto mode (${err instanceof Error ? err.message : String(err)}), falling back`,
+            `[avatar] channel=${candidate} failed in auto mode (${failure.message || err}), falling back. ${degradedReason}`,
           );
           continue;
         }
@@ -544,14 +650,14 @@ export async function getOrCreateAvatarClip(
           ) VALUES (?, ?, ?, ?, ?, ?)`,
         ).run(cacheKey, req.projectId, assetId, provider, providerJobId, now);
 
-        return {
+        return withFallback({
           assetId,
           cached: false,
           provider,
           providerJobId,
           channelUsed: candidate,
           durationMs: probe.durationMs ?? durationMs,
-        };
+        });
       }
 
       throw new AvatarProviderError(

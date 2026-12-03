@@ -1,3 +1,4 @@
+import { hasLatinWords, userFacingProviderMessage } from '@dh/shared';
 import type {
   AssetKind,
   AssetRecord,
@@ -39,7 +40,8 @@ export interface AssetWithPreview extends AssetRecord {
 export interface HealthInfo {
   ok: boolean;
   workerOnline: boolean;
-  runtimeRoot: string;
+  version?: string;
+  ffmpegAvailable?: boolean;
 }
 
 export interface BreezeStatus {
@@ -184,7 +186,7 @@ export interface NarrationProgress {
   progress: number;
   detail: string;
   logs: string[];
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'degraded';
   startedAt: number;
   updatedAt: number;
 }
@@ -202,9 +204,19 @@ export interface AvatarClipsProgress {
   billedSeconds: number;
   channel?: string;
   logs: string[];
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'degraded';
   startedAt: number;
   updatedAt: number;
+}
+
+export class AssetUploadError extends Error {
+  readonly assetId: string;
+
+  constructor(message: string, assetId: string) {
+    super(message);
+    this.name = 'AssetUploadError';
+    this.assetId = assetId;
+  }
 }
 
 export interface CreateNarrationPayload {
@@ -244,6 +256,7 @@ export class ApiError extends Error {
   readonly requestId?: string;
   readonly channel?: string;
   readonly details?: unknown;
+  readonly rawMessage?: string;
 
   constructor(
     message: string,
@@ -253,6 +266,7 @@ export class ApiError extends Error {
       requestId?: string;
       channel?: string;
       details?: unknown;
+      rawMessage?: string;
     },
   ) {
     super(message);
@@ -262,6 +276,7 @@ export class ApiError extends Error {
     this.requestId = opts.requestId;
     this.channel = opts.channel;
     this.details = opts.details;
+    this.rawMessage = opts.rawMessage;
   }
 }
 
@@ -291,7 +306,8 @@ function localizeApiMessage(message: string, status?: number, errorCode?: string
     return '本地安全令牌已失效或缺失，请刷新页面重新建立会话。';
   }
   if (code === 'cors_origin_forbidden' || code === 'host_forbidden') {
-    return '请求来源受安全策略拦截，请直接通过本机地址 http://127.0.0.1:3001 访问工作台。';
+    if (code === 'host_forbidden' && message && /127\.0\.0\.1:\d+/.test(message)) return message;
+    return '请求来源受安全策略拦截，请通过本机回环地址访问工作台，或配置允许的主机名。';
   }
 
   // Upload / payload / JSON errors
@@ -301,8 +317,11 @@ function localizeApiMessage(message: string, status?: number, errorCode?: string
   if (code === 'invalid_json') {
     return '请求数据格式异常，请刷新页面后重试。';
   }
-  if (code === 'media_probe_failed') {
-    return '媒体文件解析失败，请确认文件完整且格式受支持（如提示缺少 FFmpeg，请点击右上角「环境体检」一键修复）。';
+  if (code === 'ffmpeg_missing' || code === 'media_probe_failed') {
+    if (code === 'ffmpeg_missing' || /未安装 FFmpeg|未找到 ffprobe|ENOENT/i.test(message)) {
+      return '未检测到 FFmpeg / FFprobe，素材未标记为损坏。请点击右上角「环境体检」安装修复后再重试。';
+    }
+    return '媒体文件解析失败，请确认文件完整且格式受支持。';
   }
   if (code === 'invalid_audio_asset') {
     return '所选素材不是已就绪的有效音频文件，请重新选择或上传音频素材。';
@@ -320,10 +339,22 @@ function localizeApiMessage(message: string, status?: number, errorCode?: string
   if (code === 'heygen_preflight_blocked') {
     return message;
   }
-  if (code === 'insufficient_credit' || status === 402 || /insufficient_credit|requires \d+ credits|insufficient credits/i.test(message)) {
-    return /请前往|积分不足|余额不足/.test(message)
-      ? message
-      : `云端账户余额或积分不足，请先前往服务商控制台充值，或切换其他通道后重试。（${message}）`;
+  if (code === 'missing_api_key') {
+    return '尚未配置云端 API Key，请先在右上角对应配置抽屉中填写并保存。';
+  }
+  if (
+    code === 'insufficient_credit' ||
+    code === 'audio_processing_error' ||
+    code === 'rate_limit_exceeded' ||
+    code === 'rate_limited' ||
+    status === 402 ||
+    status === 429 ||
+    /insufficient_credit|requires \d+ credits|insufficient credits|audio_processing_error/i.test(message)
+  ) {
+    return userFacingProviderMessage({ status, code, message }).message;
+  }
+  if (code === 'heygen_asset_upload_network_error' || /heygen_asset_upload_network_error/i.test(message)) {
+    return '上传形象到 HeyGen 时网络失败，请检查网络后重试。本次不会重复扣费。';
   }
   if (
     code === 'auth_required' ||
@@ -331,9 +362,6 @@ function localizeApiMessage(message: string, status?: number, errorCode?: string
     (status === 401 && /unauthorized|authentication required|invalid api key/i.test(message))
   ) {
     return '云端 API Key 无效或已过期，请点击右上角对应配置抽屉更新并重新校验密钥。';
-  }
-  if (code === 'rate_limit_exceeded' || status === 429) {
-    return '请求过于频繁触发上游限流（429），请稍候几秒后再重试。';
   }
   if (code === 'unconfigured') {
     return message || '尚未配置云端 API Key，请先在右上角对应配置抽屉中填写并保存。';
@@ -343,8 +371,10 @@ function localizeApiMessage(message: string, status?: number, errorCode?: string
   }
 
   // Draft / asset / render workflow errors
-  if (status === 409 && /Draft conflict/i.test(message)) {
-    return '草稿版本已更新（其他窗口或任务已保存新版本），请刷新页面获取最新版本后再保存。';
+  if (code === 'draft_conflict' || /Draft conflict|草稿版本冲突/i.test(message)) {
+    return /草稿版本冲突/.test(message)
+      ? message
+      : '草稿版本已更新（其他窗口或任务已保存新版本）。请重新加载最新草稿，或选择覆盖保存。';
   }
   if (code === 'asset_in_use') {
     return message;
@@ -359,7 +389,7 @@ function localizeApiMessage(message: string, status?: number, errorCode?: string
     return '本地渲染任务超时或 Render Worker 未在线，请点击右上角「环境体检」检查渲染浏览器与 Worker 状态后重试。';
   }
   if (/Failed to fetch|fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|network_error/i.test(message)) {
-    return `网络连接失败，请检查网络/代理设置或确认本地服务正常运行后重试。（${message}）`;
+    return '网络连接失败，请检查网络或代理后重试。';
   }
   if (/Invalid timeline/i.test(message)) {
     return '时间轴校验未通过，请检查字幕内容与片段时长设置。';
@@ -367,20 +397,39 @@ function localizeApiMessage(message: string, status?: number, errorCode?: string
   if (/Timeline validation failed after avatar generation/i.test(message)) {
     return '生成的数字人片段与当前时间轴时长不匹配，请查看详细原因后重新生成。';
   }
-  return message;
+  if (message && /[\u4e00-\u9fff]/.test(message) && !hasLatinWords(message)) {
+    return message;
+  }
+  if (message && /[\u4e00-\u9fff]/.test(message)) {
+    const cleaned = userFacingProviderMessage({ status, code, message }).message;
+    if (!hasLatinWords(cleaned)) return cleaned;
+  }
+  return userFacingProviderMessage({ status, code, message }).message;
+}
+
+export function technicalApiDetail(err: unknown): string | undefined {
+  if (!(err instanceof ApiError)) return undefined;
+  const lines: string[] = [];
+  if (err.rawMessage && err.rawMessage !== err.message) lines.push(err.rawMessage);
+  if (err.errorCode) lines.push(`错误码：${err.errorCode}`);
+  if (err.requestId) lines.push(`请求编号：${err.requestId}`);
+  if (typeof err.status === 'number' && err.status > 0) lines.push(`HTTP ${err.status}`);
+  return lines.length > 0 ? lines.join('\n') : undefined;
 }
 
 export function formatApiError(err: unknown): string {
   if (err instanceof ApiError) {
     const baseMsg = localizeApiMessage(err.message, err.status, err.errorCode);
     const detailText = summarizeApiDetails(err.details);
-    const parts = [baseMsg];
-    if (detailText && !baseMsg.includes(detailText)) {
-      parts.push(`详情：${detailText}`);
+    if (
+      detailText &&
+      !baseMsg.includes(detailText) &&
+      /[\u4e00-\u9fff]/.test(detailText) &&
+      !hasLatinWords(detailText)
+    ) {
+      return `${baseMsg} ${detailText}`;
     }
-    if (err.errorCode) parts.push(`[${err.errorCode}]`);
-    if (err.requestId) parts.push(`(requestId: ${err.requestId})`);
-    return parts.join(' ');
+    return baseMsg;
   }
   const raw = err instanceof Error ? err.message : String(err);
   return localizeApiMessage(raw);
@@ -434,6 +483,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
       requestId: typeof data?.requestId === 'string' ? data.requestId : undefined,
       channel: typeof data?.channel === 'string' ? data.channel : undefined,
       details: data?.details,
+      rawMessage: typeof data?.rawError === 'string' ? data.rawError : undefined,
     });
   }
   if (data === null) {
@@ -480,6 +530,7 @@ export interface EnvDoctorReport {
   appVersion: string;
   platform: string;
   runtimeRoot: string;
+  dataDir?: string;
   items: EnvCheckItem[];
 }
 
@@ -654,10 +705,39 @@ export async function listProjectJobs(projectId: string) {
 }
 
 export async function createDemoAssets(projectId: string) {
-  return jsonFetch<{ assets: AssetWithPreview[] }>(
+  return jsonFetch<{ assets: AssetWithPreview[]; message?: string }>(
     `/api/video-projects/${projectId}/demo-assets`,
     { method: 'POST' },
   );
+}
+
+async function putUploadWithRetry(
+  projectId: string,
+  assetId: string,
+  initialUrl: string,
+  file: Blob,
+): Promise<void> {
+  let uploadUrl = initialUrl;
+  let lastMessage = '上传失败，请重试';
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const putResp = await fetch(uploadUrl, { method: 'PUT', body: file });
+      if (putResp.ok) return;
+      lastMessage = `上传被拒绝（HTTP ${putResp.status}），请重试`;
+    } catch {
+      lastMessage = '上传连接中断，请重试';
+    }
+    if (attempt === 2) break;
+    const refreshed = await jsonFetch<{ uploadUrl: string }>(
+      `/api/video-projects/${projectId}/assets/${assetId}/upload-url`,
+      { method: 'POST' },
+    );
+    uploadUrl = refreshed.uploadUrl;
+  }
+  await jsonFetch(`/api/video-projects/${projectId}/assets/${assetId}/fail`, {
+    method: 'POST',
+  }).catch(() => undefined);
+  throw new Error(lastMessage);
 }
 
 export async function uploadAssetFile(
@@ -678,16 +758,32 @@ export async function uploadAssetFile(
     }),
   });
 
-  const putResp = await fetch(initRes.uploadUrl, {
-    method: 'PUT',
-    body: file,
-  });
-  if (!putResp.ok) {
-    throw new Error(`Upload failed: HTTP ${putResp.status}`);
+  try {
+    await putUploadWithRetry(projectId, initRes.assetId, initRes.uploadUrl, file);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '上传失败，请重试';
+    throw new AssetUploadError(message, initRes.assetId);
   }
 
   const done = await jsonFetch<{ asset: AssetWithPreview }>(
     `/api/video-projects/${projectId}/assets/${initRes.assetId}/complete`,
+    { method: 'POST' },
+  );
+  return done.asset;
+}
+
+export async function retryAssetUpload(
+  projectId: string,
+  assetId: string,
+  file: File,
+): Promise<AssetWithPreview> {
+  const refreshed = await jsonFetch<{ uploadUrl: string }>(
+    `/api/video-projects/${projectId}/assets/${assetId}/upload-url`,
+    { method: 'POST' },
+  );
+  await putUploadWithRetry(projectId, assetId, refreshed.uploadUrl, file);
+  const done = await jsonFetch<{ asset: AssetWithPreview }>(
+    `/api/video-projects/${projectId}/assets/${assetId}/complete`,
     { method: 'POST' },
   );
   return done.asset;
@@ -718,6 +814,7 @@ export async function generateDraft(
     narrationAssetId: string;
     portraitAssetId?: string;
     layoutMode?: 'full-avatar' | 'with-broll';
+    avatarProfileId?: string;
     brollAssetIds?: string[];
     musicAssetId?: string;
     captions?: Timeline['captions'];
@@ -755,6 +852,7 @@ export async function updateDraft(
   projectId: string,
   baseRevision: number,
   timeline: Timeline,
+  options?: { overwrite?: boolean },
 ) {
   return jsonFetch<{
     draft: DraftRecord;
@@ -763,7 +861,7 @@ export async function updateDraft(
   }>(`/api/video-projects/${projectId}/drafts/${baseRevision}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ timeline }),
+    body: JSON.stringify({ timeline, overwrite: options?.overwrite === true }),
   });
 }
 
@@ -1099,7 +1197,7 @@ export interface ProjectOutputsResponse {
   storageDirs: {
     rendersDir: string;
     avatarsDir: string;
-    storageRoot: string;
+    storageRoot?: string;
   };
 }
 
@@ -1129,7 +1227,12 @@ export async function openLocalFolder(
   target: 'renders' | 'avatars' | 'avatar-profiles' | 'assets' | 'storage',
   projectId = 'proj_default',
 ) {
-  return jsonFetch<{ opened: boolean; path: string }>('/api/workbench/open-folder', {
+  return jsonFetch<{
+    opened: boolean;
+    projectId: string;
+    target: string;
+    relativePath: string;
+  }>('/api/workbench/open-folder', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ target, projectId }),
