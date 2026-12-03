@@ -148,7 +148,7 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
   const handleOpenFolder = async () => {
     try {
       const res = await openLocalFolder('avatars', projectId);
-      setFolderNotice(`已打开本地目录：${res.path}`);
+      setFolderNotice(`已打开本地目录：${res.relativePath}`);
     } catch (err) {
       setFolderNotice(`打开目录失败：${formatApiError(err)}`);
     }

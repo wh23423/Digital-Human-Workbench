@@ -19,6 +19,8 @@ import {
   canonicalMimeForFamily,
   declaredMimeMatchesKind,
   describeAvatarOutcome,
+  heygenClipDurationSec,
+  heygenDurationBlocker,
   kindMismatchMessage,
   mapClipProgressToOverall,
   tickProgressWithinStage,
@@ -1572,30 +1574,57 @@ workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
   });
 });
 
+const PROJECT_FOLDER_TARGETS = new Set(['renders', 'avatars', 'assets']);
+
+function resolveProjectFolder(
+  projectId: string,
+  target: string,
+):
+  | { ok: true; relativePath: string; absolutePath: string }
+  | { ok: false; status: number; code: string; error: string } {
+  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+    return { ok: false, status: 400, code: 'INVALID_PROJECT_ID', error: '项目编号格式不正确' };
+  }
+  const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId);
+  if (!project) {
+    return { ok: false, status: 404, code: 'PROJECT_NOT_FOUND', error: '找不到这个项目' };
+  }
+  if (!PROJECT_FOLDER_TARGETS.has(target)) {
+    return {
+      ok: false,
+      status: 400,
+      code: 'FOLDER_NOT_IN_PROJECT',
+      error: '该目录不属于当前项目',
+    };
+  }
+  const relativePath = `projects/${projectId}/${target}`;
+  const storageRoot = path.resolve(config.storageDir);
+  const absolutePath = path.resolve(storageRoot, relativePath);
+  if (absolutePath !== storageRoot && !absolutePath.startsWith(storageRoot + path.sep)) {
+    return { ok: false, status: 400, code: 'INVALID_TARGET', error: '目标目录不合法' };
+  }
+  return { ok: true, relativePath, absolutePath };
+}
+
 workbenchRouter.post('/workbench/open-folder', async (req, res) => {
   const target = String(req.body?.target || 'renders');
   const projectId = String(req.body?.projectId || 'proj_default').trim();
-  if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
-    res.status(400).json({ error: 'Invalid projectId' });
-    return;
-  }
-  const storageRoot = path.resolve(config.storageDir);
-  let folderPath = storageRoot;
-  if (target === 'renders') {
-    folderPath = path.resolve(storageRoot, 'projects', projectId, 'renders');
-  } else if (target === 'avatars') {
-    folderPath = path.resolve(storageRoot, 'projects', projectId, 'avatars');
-  } else if (target === 'avatar-profiles') {
-    folderPath = path.resolve(storageRoot, 'avatar-profiles');
-  } else if (target === 'assets') {
-    folderPath = path.resolve(storageRoot, 'projects', projectId, 'assets');
-  }
-  if (folderPath !== storageRoot && !folderPath.startsWith(storageRoot + path.sep)) {
-    res.status(400).json({ error: 'Invalid target folder path' });
+  const resolved = resolveProjectFolder(projectId, target);
+  if (!resolved.ok) {
+    res.status(resolved.status).json({ code: resolved.code, error: resolved.error });
     return;
   }
 
-  fs.mkdirSync(folderPath, { recursive: true });
+  fs.mkdirSync(resolved.absolutePath, { recursive: true });
+  if (process.env.DHW_SKIP_OPEN_FOLDER === '1') {
+    res.json({
+      opened: true,
+      projectId,
+      target,
+      relativePath: resolved.relativePath,
+    });
+    return;
+  }
   try {
     const cmd =
       process.platform === 'win32'
@@ -1603,7 +1632,7 @@ workbenchRouter.post('/workbench/open-folder', async (req, res) => {
         : process.platform === 'darwin'
           ? 'open'
           : 'xdg-open';
-    const child = spawn(cmd, [path.resolve(folderPath)], {
+    const child = spawn(cmd, [resolved.absolutePath], {
       detached: true,
       stdio: 'ignore',
     });
@@ -1614,7 +1643,12 @@ workbenchRouter.post('/workbench/open-folder', async (req, res) => {
         resolve();
       });
     });
-    res.json({ opened: true, path: folderPath });
+    res.json({
+      opened: true,
+      projectId,
+      target,
+      relativePath: resolved.relativePath,
+    });
   } catch (err) {
     console.error('[workbench/open-folder] Spawn failed:', err);
     res.status(500).json({
@@ -1793,23 +1827,20 @@ workbenchRouter.post(
       if (requestedChannel === 'heygen-direct' && !eff.apiKey) {
         localBlockers.push('尚未配置 HeyGen API Key，无法使用直连通道生成视频。');
       }
-      const { min: minSec, max: maxSec } = HEYGEN_USAGE_SPEC.clipDurationRangeSec;
-      const narrationDurSec = (narrationAsset.durationMs ?? 0) / 1000;
-      if (
-        avatarClipEntries.length <= 1 &&
-        (!Number.isFinite(narrationDurSec) ||
-          narrationDurSec < minSec ||
-          narrationDurSec > maxSec)
-      ) {
-        localBlockers.push(
-          `单段口播音频时长须在 ${minSec}–${maxSec} 秒之间（当前 ${Number.isFinite(narrationDurSec) ? narrationDurSec.toFixed(2) : String(narrationDurSec)}s）。`,
-        );
-      }
       avatarClipEntries.forEach(({ clip }, idx) => {
-        const durSec = Math.max(0, (clip.endFrame - clip.startFrame) / fps);
-        if (!Number.isFinite(durSec) || durSec < minSec || durSec > maxSec) {
+        const durSec = heygenClipDurationSec({
+          startFrame: clip.startFrame,
+          endFrame: clip.endFrame,
+          fps,
+          narrationDurationMs: narrationAsset.durationMs,
+        });
+        const durationBlock = heygenDurationBlocker(
+          durSec,
+          HEYGEN_USAGE_SPEC.clipDurationRangeSec,
+        );
+        if (durationBlock) {
           localBlockers.push(
-            `第 ${idx + 1} 段口播时长为 ${durSec.toFixed(1)} 秒，单段口播音频时长须在 ${minSec}–${maxSec} 秒之间。`,
+            avatarClipEntries.length > 1 ? `第 ${idx + 1} 段：${durationBlock}` : durationBlock,
           );
         }
       });
@@ -1867,6 +1898,7 @@ workbenchRouter.post(
     let degraded = false;
     let degradedFrom: string | null = null;
     let degradedReason: string | null = null;
+    let fallbackCode: string | null = null;
     const generationStartedAt = Date.now();
 
     try {
@@ -1964,10 +1996,11 @@ workbenchRouter.post(
         }
 
         channelUsed = resClip.channelUsed;
-        if (resClip.degraded) {
+        if (resClip.fallback || resClip.degraded) {
           degraded = true;
           degradedFrom = resClip.degradedFrom ?? degradedFrom;
-          degradedReason = resClip.degradedReason ?? degradedReason;
+          degradedReason = resClip.fallbackReason ?? resClip.degradedReason ?? degradedReason;
+          fallbackCode = resClip.fallbackCode ?? fallbackCode;
         }
         clip.assetId = resClip.assetId;
         clip.sourceStartFrame = 0;
@@ -1981,6 +2014,9 @@ workbenchRouter.post(
           degraded: resClip.degraded,
           degradedFrom: resClip.degradedFrom ?? null,
           degradedReason: resClip.degradedReason ?? null,
+          fallback: Boolean(resClip.fallback),
+          fallbackReason: resClip.fallbackReason ?? null,
+          fallbackCode: resClip.fallbackCode ?? null,
         });
 
         const donePct =
@@ -2033,6 +2069,8 @@ workbenchRouter.post(
       );
 
       const outcome = describeAvatarOutcome({
+        fallback: degraded,
+        fallbackReason: degradedReason,
         degraded,
         degradedReason,
         channelUsed,
@@ -2055,6 +2093,9 @@ workbenchRouter.post(
         degraded,
         degradedFrom,
         degradedReason,
+        fallback: degraded,
+        fallbackReason: degraded ? degradedReason : null,
+        fallbackCode: degraded ? fallbackCode : null,
         draft,
         timeline: validation.timeline,
         assetUrls: resolveTimelineAssetUrls(validation.timeline, assetsById),

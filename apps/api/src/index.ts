@@ -15,6 +15,7 @@ import { kaikouRouter } from './routes/kaikou.js';
 import { workbenchRouter } from './routes/workbench.js';
 import { storageRouter } from './storage.js';
 import { isMediaToolchainAvailable } from './media.js';
+import { toPublicError } from './public-error.js';
 import { buildAllowedCorsOrigins, safeTokenEqual } from './security.js';
 
 function extractAuthToken(req: express.Request): string | null {
@@ -207,6 +208,11 @@ export function createApp(): express.Express {
       _next: express.NextFunction,
     ) => {
       if (res.headersSent) return;
+      const pub = toPublicError(err);
+      if (pub.code === 'DATABASE_ERROR') {
+        res.status(500).json({ code: pub.code, error: pub.error });
+        return;
+      }
       const errObj = err as {
         status?: number;
         statusCode?: number;

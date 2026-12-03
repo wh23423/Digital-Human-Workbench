@@ -1826,8 +1826,12 @@ test('15. Concurrent auto vs explicit heygen-direct isolate fallback/errors whil
     assert.equal(autoFailRes.status, 200, `Expected auto fallback 200, got: ${autoFailRes.rawText}`);
     assert.equal(autoFailRes.body.channelUsed, 'local-ffmpeg');
     assert.equal(autoFailRes.body.degraded, true);
+    assert.equal(autoFailRes.body.fallback, true);
+    assert.match(String(autoFailRes.body.fallbackReason), /余额|积分/);
+    assert.equal(autoFailRes.body.fallbackCode, 'insufficient_credit');
     assert.match(String(autoFailRes.body.degradedReason), /余额|积分/);
     assert.doesNotMatch(String(autoFailRes.body.degradedReason), /Your account|[A-Za-z]{4,}/);
+    assert.doesNotMatch(String(autoFailRes.body.fallbackReason), /Your account|[A-Za-z]{4,}/);
     assert.equal(explicitFailRes.status, 402, `Expected explicit 402, got: ${explicitFailRes.rawText}`);
     assert.equal(explicitFailRes.body.errorCode, 'insufficient_credit');
     assert.match(String(explicitFailRes.body.error), /余额|积分/);
@@ -1838,6 +1842,17 @@ test('15. Concurrent auto vs explicit heygen-direct isolate fallback/errors whil
       1,
       'Upstream direct job must be coalesced to 1 submit across auto and explicit callers',
     );
+
+    const mcp = await import('../dist/mcp/server.js');
+    const mcpRes = await mcp.callMcpTool('workbench_generate_avatar_clips', {
+      projectId,
+      revision: baseRevision,
+    });
+    assert.equal(mcpRes.ok, true, mcpRes.error);
+    assert.equal(mcpRes.result.fallback, true);
+    assert.match(String(mcpRes.result.fallbackReason), /余额|积分/);
+    assert.equal(mcpRes.result.fallbackCode, 'insufficient_credit');
+    assert.doesNotMatch(JSON.stringify(mcpRes.result), /Your account|datatype mismatch/);
 
     // B. Success case: concurrent auto + explicit heygen-direct share single upstream paid job
     resetMockCounters();
@@ -1950,6 +1965,22 @@ test('V-102 / F-18: auto channel blocks HeyGen preflight failures before any ups
     mockState.requests.filter((r) => r.path === '/v3/models/avatars').length,
     0,
     'preflight block must not submit a paid HeyGen job',
+  );
+  resetMockCounters();
+  const blockedDirect = await apiFetch(
+    `/api/video-projects/${projectId}/drafts/${draftRes.body.draft.revision}/avatar-clips`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ channel: 'heygen-direct' }),
+    },
+  );
+  assert.equal(blockedDirect.status, 422, blockedDirect.rawText);
+  assert.equal(blockedDirect.body.code, 'HEYGEN_PREFLIGHT_BLOCKED');
+  assert.match(String(blockedDirect.body.error), /1\.50/);
+  assert.equal(
+    mockState.requests.filter((r) => r.path.startsWith('/v3/')).length,
+    0,
+    'a 1.5s narration must not reach HeyGen at all',
   );
 });
 

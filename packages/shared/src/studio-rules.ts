@@ -147,14 +147,42 @@ export function tickProgressWithinStage(current: number, ceiling: number): numbe
   return Math.min(ceiling, Math.round(current) + 1);
 }
 
+/** Clip length HeyGen should be judged on: the stored audio, not a timeline padded up to 2s. */
+export function heygenClipDurationSec(input: {
+  startFrame: number;
+  endFrame: number;
+  fps: number;
+  narrationDurationMs?: number | null;
+}): number {
+  const fps = input.fps > 0 ? input.fps : 30;
+  const frameSec = Math.max(0, (input.endFrame - input.startFrame) / fps);
+  const assetSec = (input.narrationDurationMs ?? 0) / 1000;
+  if (assetSec > 0) return Math.min(frameSec, assetSec);
+  return frameSec;
+}
+
+export function heygenDurationBlocker(
+  durationSec: number,
+  range: { min: number; max: number } = { min: 2, max: 60 },
+): string | null {
+  if (!Number.isFinite(durationSec) || durationSec < range.min || durationSec > range.max) {
+    const shown = Number.isFinite(durationSec) ? durationSec.toFixed(2) : String(durationSec);
+    return `单段口播音频时长须在 ${range.min}–${range.max} 秒之间（当前 ${shown}s）。`;
+  }
+  return null;
+}
+
 export function describeAvatarOutcome(input: {
   degraded?: boolean;
   degradedReason?: string | null;
+  fallback?: boolean;
+  fallbackReason?: string | null;
   channelUsed?: string | null;
   clipsGenerated?: number;
 }): { tone: 'success' | 'warning'; title: string; detail: string } {
-  if (input.degraded) {
-    const reason = input.degradedReason?.trim() || '上游生成失败';
+  if (input.fallback || input.degraded) {
+    const reason =
+      input.fallbackReason?.trim() || input.degradedReason?.trim() || '上游生成失败';
     return {
       tone: 'warning',
       title: '已改用本机静帧，不是云端数字人成片',

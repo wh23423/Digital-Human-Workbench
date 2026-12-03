@@ -267,6 +267,10 @@ export interface GeneratedAvatarClipInfo {
   degraded?: boolean;
   degradedFrom?: string | null;
   degradedReason?: string | null;
+  /** True when auto mode substituted a local still after the paid provider failed. */
+  fallback?: boolean;
+  fallbackReason?: string | null;
+  fallbackCode?: string | null;
 }
 
 export interface AvatarClipGenerationResponse {
@@ -277,6 +281,9 @@ export interface AvatarClipGenerationResponse {
   degraded?: boolean;
   degradedFrom?: string | null;
   degradedReason?: string | null;
+  fallback?: boolean;
+  fallbackReason?: string | null;
+  fallbackCode?: string | null;
   draft: DraftRecord;
   timeline: import('./timeline.js').Timeline;
   assetUrls: Record<string, { url: string; mimeType: string; kind: string }>;

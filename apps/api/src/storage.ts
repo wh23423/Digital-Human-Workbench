@@ -164,6 +164,17 @@ storageRouter.put('/upload/:token', (req, res) => {
     return;
   }
 
+  const readyAsset = db
+    .prepare(`SELECT id FROM assets WHERE storage_key = ? AND status = 'ready' LIMIT 1`)
+    .get(payload.key) as { id: string } | undefined;
+  if (readyAsset) {
+    res.status(409).json({
+      code: 'ASSET_ALREADY_READY',
+      error: '素材已入库，不能再用旧的上传地址覆盖文件。',
+    });
+    return;
+  }
+
   const nowSec = Math.floor(Date.now() / 1000);
   pruneConsumedJtis(nowSec);
   const tokenKey = payload.jti || req.params.token;

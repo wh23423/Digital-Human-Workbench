@@ -1227,7 +1227,12 @@ export async function openLocalFolder(
   target: 'renders' | 'avatars' | 'avatar-profiles' | 'assets' | 'storage',
   projectId = 'proj_default',
 ) {
-  return jsonFetch<{ opened: boolean; path: string }>('/api/workbench/open-folder', {
+  return jsonFetch<{
+    opened: boolean;
+    projectId: string;
+    target: string;
+    relativePath: string;
+  }>('/api/workbench/open-folder', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ target, projectId }),

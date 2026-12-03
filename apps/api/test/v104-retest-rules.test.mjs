@@ -7,6 +7,8 @@ import {
   assetKindMatchesMedia,
   canRetryFailedAsset,
   describeAvatarOutcome,
+  heygenClipDurationSec,
+  heygenDurationBlocker,
   generationBlockedByPreflight,
   isGenerateShortcut,
   isSaveShortcut,
@@ -93,10 +95,32 @@ test('V-105: save shortcut works even while an input is focused', () => {
   assert.doesNotMatch(app, /isSaveShortcut\(event\) && !typing/);
 });
 
+test('V-102: a padded 2.0s timeline still uses the stored 1.5s audio', () => {
+  const sec = heygenClipDurationSec({
+    startFrame: 0,
+    endFrame: 60,
+    fps: 30,
+    narrationDurationMs: 1500,
+  });
+  assert.equal(sec, 1.5);
+  assert.match(heygenDurationBlocker(sec) || '', /1\.50/);
+  assert.equal(
+    heygenDurationBlocker(
+      heygenClipDurationSec({
+        startFrame: 0,
+        endFrame: 90,
+        fps: 30,
+        narrationDurationMs: 10000,
+      }),
+    ),
+    null,
+  );
+});
+
 test('V-103: a degraded avatar result is a warning, not a green success', () => {
   const warning = describeAvatarOutcome({
-    degraded: true,
-    degradedReason: '账户余额或积分不足，已改用本机静帧视频',
+    fallback: true,
+    fallbackReason: '账户余额或积分不足，已改用本机静帧视频',
     channelUsed: 'local-ffmpeg',
     clipsGenerated: 1,
   });

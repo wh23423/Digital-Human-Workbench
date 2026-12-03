@@ -10,6 +10,7 @@ import {
   validateTimelineWithAssets,
 } from '@dh/shared';
 import { config } from '../config.js';
+import { PublicApiError, toPublicError } from '../public-error.js';
 import { db } from '../db.js';
 import { generateDraftTimeline } from '../providers/agent.js';
 import {
@@ -476,7 +477,13 @@ export const MCP_RESOURCES = [
 export async function callMcpTool(
   toolName: string,
   rawArgs: Record<string, unknown> = {},
-): Promise<{ ok: boolean; durationMs: number; result?: unknown; error?: string }> {
+): Promise<{
+  ok: boolean;
+  durationMs: number;
+  result?: unknown;
+  error?: string;
+  errorCode?: string;
+}> {
   const t0 = performance.now();
   const explicitProjectId =
     rawArgs.projectId !== undefined && rawArgs.projectId !== null
@@ -586,7 +593,7 @@ export async function callMcpTool(
           }
         }
         const kind = rawArgs.kind ? String(rawArgs.kind) : null;
-        const limit = Math.max(1, Math.min(100, Number(rawArgs.limit || 20)));
+        const limit = parseListLimit(rawArgs.limit);
         const rows = (
           kind
             ? db
@@ -880,8 +887,14 @@ export async function callMcpTool(
           assetId: string;
           cached: boolean;
           provider: string;
+          fallback: boolean;
+          fallbackReason: string | null;
+          fallbackCode: string | null;
         }> = [];
         let channelUsed: string | undefined;
+        let fallback = false;
+        let fallbackReason: string | null = null;
+        let fallbackCode: string | null = null;
 
         for (let i = 0; i < updatedClips.length; i++) {
           const clip = updatedClips[i];
@@ -911,6 +924,11 @@ export async function callMcpTool(
               : undefined,
           });
           channelUsed = res.channelUsed;
+          if (res.fallback || res.degraded) {
+            fallback = true;
+            fallbackReason = res.fallbackReason ?? res.degradedReason ?? fallbackReason;
+            fallbackCode = res.fallbackCode ?? fallbackCode;
+          }
           updatedClips[i] = { ...clip, assetId: res.assetId, sourceStartFrame: 0, muted: true };
           const clipAssetRow = db
             .prepare('SELECT * FROM assets WHERE id = ?')
@@ -923,6 +941,9 @@ export async function callMcpTool(
             assetId: res.assetId,
             cached: res.cached,
             provider: res.provider,
+            fallback: Boolean(res.fallback || res.degraded),
+            fallbackReason: res.fallbackReason ?? res.degradedReason ?? null,
+            fallbackCode: res.fallbackCode ?? null,
           });
         }
 
@@ -954,6 +975,9 @@ export async function callMcpTool(
         result = {
           jobId,
           channelUsed,
+          fallback,
+          fallbackReason,
+          fallbackCode,
           draft,
           timeline: validation.timeline,
           assetUrls,
@@ -1109,9 +1133,14 @@ export async function callMcpTool(
     return { ok: true, durationMs: roundedMs, result };
   } catch (err) {
     const durationMs = performance.now() - t0;
-    const msg = err instanceof Error ? err.message : String(err);
-    recordMcpCall(toolName, false, durationMs, argsSummary, undefined, msg);
-    return { ok: false, durationMs: Math.round(durationMs), error: msg };
+    const pub = toPublicError(err);
+    recordMcpCall(toolName, false, durationMs, argsSummary, undefined, pub.error);
+    return {
+      ok: false,
+      durationMs: Math.round(durationMs),
+      error: pub.error,
+      errorCode: pub.code,
+    };
   } finally {
     activeCallMap.delete(activeId);
   }
@@ -1607,7 +1636,12 @@ async function handleSingleJsonRpcRequest(
                 text: JSON.stringify(
                   execRes.ok
                     ? { ok: true, durationMs: execRes.durationMs, data: execRes.result }
-                    : { ok: false, durationMs: execRes.durationMs, error: execRes.error },
+                    : {
+                        ok: false,
+                        durationMs: execRes.durationMs,
+                        error: execRes.error,
+                        errorCode: execRes.errorCode,
+                      },
                   null,
                   2,
                 ),
@@ -1671,6 +1705,7 @@ async function handleSingleJsonRpcRequest(
       },
     };
   } catch (err) {
+    const pub = toPublicError(err);
     return {
       isNotification: false,
       response: {
@@ -1678,11 +1713,20 @@ async function handleSingleJsonRpcRequest(
         id,
         error: {
           code: -32603,
-          message: err instanceof Error ? err.message : String(err),
+          message: `${pub.error}（${pub.code}）`,
         },
       },
     };
   }
+}
+
+function parseListLimit(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === '') return 20;
+  const n = typeof raw === 'number' ? raw : Number(String(raw));
+  if (!Number.isInteger(n) || n < 1 || n > 100) {
+    throw new PublicApiError('INVALID_ARGUMENT', 'limit 必须是 1 到 100 的整数');
+  }
+  return n;
 }
 
 mcpRouter.get('/', (req, res) => {

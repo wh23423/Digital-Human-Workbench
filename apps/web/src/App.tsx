@@ -1848,6 +1848,8 @@ export const App: React.FC = () => {
 
       const channelLabel = res.channelUsed || avatarChannel;
       const outcome = describeAvatarOutcome({
+        fallback: res.fallback,
+        fallbackReason: res.fallbackReason,
         degraded: res.degraded,
         degradedReason: res.degradedReason,
         channelUsed: channelLabel,
