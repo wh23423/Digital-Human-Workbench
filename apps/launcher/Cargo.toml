@@ -1,0 +1,22 @@
+[package]
+name = "digital-human-launcher"
+version = "1.1.0"
+edition = "2021"
+
+[[bin]]
+name = "digital-human-workbench"
+path = "src/main.rs"
+
+[dependencies]
+tao = "0.38"
+wry = "0.58"
+windows-sys = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Dwm",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true

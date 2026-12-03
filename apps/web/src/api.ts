@@ -1,0 +1,1253 @@
+import type {
+  AssetKind,
+  AssetRecord,
+  AvatarClipGenerationRequest,
+  AvatarClipGenerationResponse,
+  AvatarProfileConfigureResponse,
+  AvatarProfileCreateRequest,
+  AvatarProfileRecord,
+  AvatarProfileUpdateRequest,
+  BreezeCloudClonePreviewResponse,
+  BreezeCloudConfigDeleteResponse,
+  BreezeCloudConfigUpdateRequest,
+  BreezeCloudConfigUpdateResponse,
+  BreezeCloudDesignPreviewResponse,
+  BreezeCloudModelId,
+  BreezeCloudPreflightResponse,
+  BreezeCloudStatusResponse,
+  BreezeCloudVerifyRequest,
+  BreezeCloudVoice,
+  BreezeCloudVoiceListResponse,
+  DraftRecord,
+  HeyGenAvatarModel,
+  HeyGenConfigDeleteResponse,
+  HeyGenConfigUpdateRequest,
+  HeyGenConfigUpdateResponse,
+  HeyGenPreflightResponse,
+  HeyGenResolution,
+  HeyGenStatusResponse,
+  HeyGenVerifyRequest,
+  JobRecord,
+  Timeline,
+} from '@dh/shared';
+import type { ResolvedAssetMedia } from '@dh/templates';
+
+export interface AssetWithPreview extends AssetRecord {
+  previewUrl: string | null;
+}
+
+export interface HealthInfo {
+  ok: boolean;
+  workerOnline: boolean;
+  runtimeRoot: string;
+}
+
+export interface BreezeStatus {
+  installed: boolean;
+  running: boolean;
+  modelLoaded: boolean;
+  loading: boolean;
+  device: string | null;
+  gpuName: string | null;
+  vramUsedMb: number | null;
+  vramTotalMb: number | null;
+  error: string | null;
+  modelDownloaded?: boolean;
+  breezeDir?: string;
+  modelDir?: string;
+}
+
+export type BreezeDeployMirror = 'auto' | 'hf-mirror' | 'official';
+
+export type BreezeDeployStage =
+  | 'idle'
+  | 'preflight'
+  | 'source'
+  | 'venv'
+  | 'deps'
+  | 'model'
+  | 'verify'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+
+export interface BreezeDeployStepState {
+  key: 'preflight' | 'source' | 'venv' | 'deps' | 'model' | 'verify';
+  label: string;
+  status: 'pending' | 'running' | 'done' | 'skipped' | 'error';
+  detail: string;
+}
+
+export interface BreezeHardwareCheckItem {
+  key: string;
+  label: string;
+  required: string;
+  actual: string;
+  status: 'pass' | 'warn' | 'fail';
+  detail: string;
+}
+
+export interface BreezeDeployPreflight {
+  checkedAt: string;
+  hardware: {
+    gpuAvailable: boolean;
+    gpuName: string | null;
+    vramTotalMb: number | null;
+    ramTotalMb: number;
+    cpuCores: number;
+    diskFreeGb: number | null;
+    targetDrive: string;
+  };
+  tools: {
+    pythonFound: boolean;
+    pythonCmd: string | null;
+    pythonVersion: string | null;
+    pythonSupported: boolean;
+    gitFound: boolean;
+    gitVersion: string | null;
+  };
+  existing: {
+    sourceReady: boolean;
+    serverScriptReady: boolean;
+    venvReady: boolean;
+    modelReady: boolean;
+    installed: boolean;
+  };
+  paths: {
+    runtimeRoot: string;
+    breezeDir: string;
+    breezeVenvDir: string;
+    breezePython: string;
+    breezeModelDir: string;
+    hfHome: string;
+  };
+  network: {
+    githubReachable: boolean;
+    hfOfficialReachable: boolean;
+    hfMirrorReachable: boolean;
+    recommendedMirror: 'hf-mirror' | 'official';
+  };
+  requirements: {
+    minVramGb: number;
+    eagerVramGb: number;
+    fastPathVramGb: number;
+    minRamGb: number;
+    minDiskGb: number;
+    modelSizeGb: number;
+    totalDownloadGb: string;
+    pythonRange: string;
+    licenseNote: string;
+  };
+  checks: BreezeHardwareCheckItem[];
+  canDeploy: boolean;
+  recommendedMode: 'local' | 'cloud';
+  warnings: string[];
+  blockers: string[];
+}
+
+export interface BreezeDeployState {
+  status: 'idle' | 'running' | 'completed' | 'failed' | 'cancelled';
+  stage: BreezeDeployStage;
+  progress: number;
+  detail: string;
+  mirror: BreezeDeployMirror;
+  resolvedHfEndpoint: string | null;
+  steps: BreezeDeployStepState[];
+  logs: string[];
+  startedAt: string | null;
+  updatedAt: string | null;
+  finishedAt: string | null;
+  error: string | null;
+}
+
+export interface SystemMetrics {
+  timestamp: string;
+  cpuPercent: number;
+  cpuCores: number;
+  ramUsedMb: number;
+  ramTotalMb: number;
+  ramPercent: number;
+  gpuProbeDone?: boolean;
+  gpuAvailable: boolean;
+  gpuName: string | null;
+  gpuUtilPercent: number | null;
+  vramUsedMb: number | null;
+  vramTotalMb: number | null;
+  vramPercent: number | null;
+  gpuTempC: number | null;
+  refreshMs?: number;
+}
+
+export interface NarrationProgress {
+  requestId: string;
+  stage: string;
+  progress: number;
+  detail: string;
+  logs: string[];
+  status: 'running' | 'completed' | 'failed';
+  startedAt: number;
+  updatedAt: number;
+}
+
+export interface AvatarClipsProgress {
+  requestId: string;
+  stage: string;
+  progress: number;
+  detail: string;
+  totalClips: number;
+  completedClips: number;
+  currentClipIndex: number;
+  currentClipDurationSec: number;
+  totalAvatarDurationSec: number;
+  billedSeconds: number;
+  channel?: string;
+  logs: string[];
+  status: 'running' | 'completed' | 'failed';
+  startedAt: number;
+  updatedAt: number;
+}
+
+export interface CreateNarrationPayload {
+  requestId?: string;
+  text?: string;
+  voice?: string;
+  cloudVoiceId?: string;
+  cloudModelId?: BreezeCloudModelId;
+  languageCode?: string;
+  volume?: number;
+  useSpeakerBoost?: boolean;
+  withTimestamps?: boolean;
+  audioAssetId?: string;
+  engine?: 'breeze-local' | 'breeze-api' | 'edge-tts' | 'windows-sapi';
+  mode?: 'design' | 'clone' | 'direction';
+  instruction?: string;
+  refAudioAssetId?: string;
+  refText?: string;
+  cfgScale?: number;
+  temperature?: number;
+  depthTemperature?: number;
+  topK?: number;
+  topP?: number;
+  repetitionPenalty?: number;
+  doSample?: boolean;
+  maxNewTokens?: number;
+  seed?: number;
+  speed?: number;
+  pacePreset?: 'very-slow' | 'slow' | 'normal' | 'fast' | 'very-fast';
+  paragraphPauseMs?: number;
+  normalizeLoudness?: boolean;
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly errorCode?: string;
+  readonly requestId?: string;
+  readonly channel?: string;
+  readonly details?: unknown;
+
+  constructor(
+    message: string,
+    opts: {
+      status: number;
+      errorCode?: string;
+      requestId?: string;
+      channel?: string;
+      details?: unknown;
+    },
+  ) {
+    super(message);
+    this.name = 'ApiError';
+    this.status = opts.status;
+    this.errorCode = opts.errorCode;
+    this.requestId = opts.requestId;
+    this.channel = opts.channel;
+    this.details = opts.details;
+  }
+}
+
+export function formatApiError(err: unknown): string {
+  if (err instanceof ApiError) {
+    const parts = [err.message];
+    if (err.errorCode) parts.push(`[${err.errorCode}]`);
+    if (err.requestId) parts.push(`(requestId: ${err.requestId})`);
+    return parts.join(' ');
+  }
+  return err instanceof Error ? err.message : String(err);
+}
+
+async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
+  const resp = await fetch(url, init);
+  const rawText = await resp.text();
+  let data: Record<string, unknown> | null = null;
+  if (rawText) {
+    try {
+      data = JSON.parse(rawText) as Record<string, unknown>;
+    } catch {
+      data = null;
+    }
+  }
+  if (!resp.ok) {
+    const msg =
+      typeof data?.error === 'string' && data.error.trim()
+        ? data.error
+        : rawText.trim() || `HTTP ${resp.status}`;
+    throw new ApiError(msg, {
+      status: resp.status,
+      errorCode: typeof data?.errorCode === 'string' ? data.errorCode : undefined,
+      requestId: typeof data?.requestId === 'string' ? data.requestId : undefined,
+      channel: typeof data?.channel === 'string' ? data.channel : undefined,
+      details: data?.details,
+    });
+  }
+  if (data === null) {
+    throw new ApiError(`Invalid JSON response (HTTP ${resp.status})`, {
+      status: resp.status,
+    });
+  }
+  return data as T;
+}
+
+export async function getHealth() {
+  return jsonFetch<HealthInfo>('/health');
+}
+
+export async function getSystemMetrics() {
+  return jsonFetch<SystemMetrics>('/api/system/metrics');
+}
+
+export function subscribeSystemMetricsStream(
+  onData: (metrics: SystemMetrics) => void,
+  onModeChange?: (mode: 'sse' | 'poll') => void,
+): () => void {
+  let closed = false;
+  let pollTimer: number | null = null;
+  let es: EventSource | null = null;
+
+  const startFallbackPoll = () => {
+    if (closed || pollTimer !== null) return;
+    onModeChange?.('poll');
+    const tick = () => {
+      getSystemMetrics()
+        .then((m) => {
+          if (!closed) onData(m);
+        })
+        .catch(() => {});
+    };
+    tick();
+    pollTimer = window.setInterval(tick, 1000);
+  };
+
+  if (typeof EventSource !== 'undefined') {
+    try {
+      es = new EventSource('/api/system/metrics/stream');
+      es.onopen = () => {
+        if (!closed) onModeChange?.('sse');
+        if (pollTimer !== null) {
+          window.clearInterval(pollTimer);
+          pollTimer = null;
+        }
+      };
+      es.onmessage = (ev) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse(ev.data) as SystemMetrics;
+          onData(parsed);
+        } catch {
+          // ignore malformed event
+        }
+      };
+      es.onerror = () => {
+        if (closed) return;
+        // Start fast poll while EventSource reconnects
+        startFallbackPoll();
+      };
+    } catch {
+      startFallbackPoll();
+    }
+  } else {
+    startFallbackPoll();
+  }
+
+  return () => {
+    closed = true;
+    if (es) {
+      es.close();
+      es = null;
+    }
+    if (pollTimer !== null) {
+      window.clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+}
+
+export async function getNarrationProgress(requestId: string) {
+  return jsonFetch<NarrationProgress>(`/api/narrations/progress/${encodeURIComponent(requestId)}`);
+}
+
+export async function getBreezeStatus() {
+  return jsonFetch<BreezeStatus>('/api/breeze/status');
+}
+
+export async function startBreezeServer() {
+  return jsonFetch<BreezeStatus>('/api/breeze/start', { method: 'POST' });
+}
+
+export async function unloadBreezeVram() {
+  return jsonFetch<BreezeStatus>('/api/breeze/unload', { method: 'POST' });
+}
+
+export async function stopBreezeServer() {
+  return jsonFetch<BreezeStatus>('/api/breeze/stop', { method: 'POST' });
+}
+
+export async function getBreezeDeployPreflight() {
+  return jsonFetch<BreezeDeployPreflight>('/api/breeze/deploy/preflight');
+}
+
+export async function getBreezeDeployStatus() {
+  return jsonFetch<BreezeDeployState>('/api/breeze/deploy/status');
+}
+
+export async function startBreezeLocalDeploy(options?: {
+  mirror?: BreezeDeployMirror;
+  forceVerifyModel?: boolean;
+}) {
+  return jsonFetch<BreezeDeployState>('/api/breeze/deploy', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(options ?? {}),
+  });
+}
+
+export async function cancelBreezeLocalDeploy() {
+  return jsonFetch<BreezeDeployState>('/api/breeze/deploy/cancel', {
+    method: 'POST',
+  });
+}
+
+export async function listProjects() {
+  return jsonFetch<{ projects: Array<{ id: string; name: string; createdAt: string }> }>(
+    '/api/projects',
+  );
+}
+
+export async function createProject(name: string) {
+  return jsonFetch<{ project: { id: string; name: string; createdAt: string } }>(
+    '/api/projects',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name }),
+    },
+  );
+}
+
+export async function listAssets(projectId: string) {
+  return jsonFetch<{ assets: AssetWithPreview[] }>(
+    `/api/video-projects/${projectId}/assets`,
+  );
+}
+
+export async function deleteAsset(projectId: string, assetId: string) {
+  return jsonFetch<{ deleted: boolean; assetId: string }>(
+    `/api/video-projects/${encodeURIComponent(projectId)}/assets/${encodeURIComponent(assetId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function listProjectJobs(projectId: string) {
+  return jsonFetch<{ jobs: JobRecord[] }>(
+    `/api/video-projects/${encodeURIComponent(projectId)}/jobs`,
+  );
+}
+
+export async function createDemoAssets(projectId: string) {
+  return jsonFetch<{ assets: AssetWithPreview[] }>(
+    `/api/video-projects/${projectId}/demo-assets`,
+    { method: 'POST' },
+  );
+}
+
+export async function uploadAssetFile(
+  projectId: string,
+  kind: AssetKind,
+  file: File,
+): Promise<AssetWithPreview> {
+  const initRes = await jsonFetch<{
+    assetId: string;
+    uploadUrl: string;
+  }>(`/api/video-projects/${projectId}/assets`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      kind,
+      name: file.name,
+      mimeType: file.type || 'application/octet-stream',
+    }),
+  });
+
+  const putResp = await fetch(initRes.uploadUrl, {
+    method: 'PUT',
+    body: file,
+  });
+  if (!putResp.ok) {
+    throw new Error(`Upload failed: HTTP ${putResp.status}`);
+  }
+
+  const done = await jsonFetch<{ asset: AssetWithPreview }>(
+    `/api/video-projects/${projectId}/assets/${initRes.assetId}/complete`,
+    { method: 'POST' },
+  );
+  return done.asset;
+}
+
+export async function createNarration(
+  projectId: string,
+  payload: CreateNarrationPayload,
+) {
+  return jsonFetch<{
+    jobId: string;
+    narrationAssetId: string;
+    provider: string;
+    inferenceMs?: number;
+    durationMs: number;
+    audioUrl: string;
+    captions: Timeline['captions'];
+  }>(`/api/video-projects/${projectId}/narrations`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function generateDraft(
+  projectId: string,
+  payload: {
+    narrationAssetId: string;
+    portraitAssetId?: string;
+    layoutMode?: 'full-avatar' | 'with-broll';
+    brollAssetIds?: string[];
+    musicAssetId?: string;
+    captions?: Timeline['captions'];
+  },
+) {
+  return jsonFetch<{
+    jobId: string;
+    engine: string;
+    draft: DraftRecord;
+    timeline: Timeline;
+    assetUrls: Record<string, ResolvedAssetMedia>;
+  }>(`/api/video-projects/${projectId}/drafts`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function generateAvatarClips(
+  projectId: string,
+  revision: number,
+  options: AvatarClipGenerationRequest = {},
+) {
+  return jsonFetch<AvatarClipGenerationResponse>(
+    `/api/video-projects/${encodeURIComponent(projectId)}/drafts/${revision}/avatar-clips`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(options),
+    },
+  );
+}
+
+export async function updateDraft(
+  projectId: string,
+  baseRevision: number,
+  timeline: Timeline,
+) {
+  return jsonFetch<{
+    draft: DraftRecord;
+    timeline: Timeline;
+    assetUrls: Record<string, ResolvedAssetMedia>;
+  }>(`/api/video-projects/${projectId}/drafts/${baseRevision}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ timeline }),
+  });
+}
+
+export async function submitRender(projectId: string, draftRevision: number) {
+  const idempotencyKey = `web-${projectId}-rev-${draftRevision}-${Date.now()}`;
+  return jsonFetch<{ jobId: string; job: JobRecord }>(
+    `/api/video-projects/${projectId}/renders`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Idempotency-Key': idempotencyKey,
+      },
+      body: JSON.stringify({ draftRevision }),
+    },
+  );
+}
+
+export async function getJobStatus(jobId: string) {
+  return jsonFetch<{ job: JobRecord; result: Record<string, unknown> | null }>(
+    `/api/video-jobs/${jobId}`,
+  );
+}
+
+export async function getJobDownload(jobId: string) {
+  return jsonFetch<{ downloadUrl: string; outputKey: string }>(
+    `/api/video-jobs/${jobId}/download`,
+  );
+}
+
+export interface McpToolSummary {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+}
+
+export interface McpActiveCall {
+  id: string;
+  tool: string;
+  argsSummary: string;
+  startedAt: string;
+  elapsedMs: number;
+}
+
+export interface McpStatsSnapshot {
+  protocolVersion: string;
+  serverName: string;
+  serverVersion: string;
+  endpointUrl: string;
+  toolCount: number;
+  totalCalls: number;
+  successCalls: number;
+  failedCalls: number;
+  successRate: number;
+  avgLatencyMs: number;
+  p95LatencyMs: number;
+  activeCalls: McpActiveCall[];
+  recentCalls: Array<{
+    id: string;
+    tool: string;
+    ok: boolean;
+    durationMs: number;
+    timestamp: string;
+    argsSummary?: string;
+    resultSummary?: string;
+    error?: string;
+  }>;
+}
+
+export interface McpInfoResponse {
+  ok: boolean;
+  endpointUrl: string;
+  protocolVersion: string;
+  supportedProtocolVersions?: string[];
+  supportedClients?: string[];
+  serverName: string;
+  serverVersion: string;
+  llmConfigured: boolean;
+  llmModel: string;
+  tools: McpToolSummary[];
+  stats: McpStatsSnapshot;
+  clientConfigSnippet: Record<string, unknown>;
+  codexConfigSnippet?: string;
+  codexCliCommand?: string;
+  codexStdioConfigSnippet?: string;
+}
+
+export interface AgentStepTrace {
+  step: number;
+  tool: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+  durationMs: number;
+  summary: string;
+  error?: string;
+}
+
+export interface AgentRunResponse {
+  ok: boolean;
+  engine: string;
+  prompt: string;
+  projectId: string;
+  summary: string;
+  totalDurationMs: number;
+  steps: AgentStepTrace[];
+  artifacts: {
+    narrationAssetId?: string;
+    audioUrl?: string;
+    captions?: Timeline['captions'];
+    draft?: DraftRecord;
+    timeline?: Timeline;
+    assetUrls?: Record<string, ResolvedAssetMedia>;
+    renderJob?: JobRecord;
+  };
+  mcpStats: McpStatsSnapshot;
+}
+
+export interface AgentBenchmarkResponse {
+  ok: boolean;
+  totalMs: number;
+  checks: Array<{ name: string; ok: boolean; durationMs: number; detail: string }>;
+  stats: McpStatsSnapshot;
+}
+
+export async function getMcpInfo() {
+  return jsonFetch<McpInfoResponse>('/api/mcp/info');
+}
+
+export async function runAgentTask(prompt: string, projectId: string) {
+  return jsonFetch<AgentRunResponse>('/api/agent/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ prompt, projectId }),
+  });
+}
+
+export async function clearMcpLogs() {
+  return jsonFetch<{ ok: boolean; stats: McpStatsSnapshot }>('/api/mcp/logs/clear', {
+    method: 'POST',
+  });
+}
+
+export async function runAgentBenchmark(projectId: string) {
+  return jsonFetch<AgentBenchmarkResponse>('/api/agent/benchmark', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ projectId }),
+  });
+}
+
+export async function getHeyGenStatus() {
+  return jsonFetch<HeyGenStatusResponse>('/api/heygen/status');
+}
+
+export async function updateHeyGenConfig(payload: HeyGenConfigUpdateRequest) {
+  const normalized: HeyGenConfigUpdateRequest = {
+    ...(payload.apiKey !== undefined && payload.apiKey.trim()
+      ? { apiKey: payload.apiKey.trim() }
+      : {}),
+    ...(payload.baseUrl !== undefined ? { baseUrl: payload.baseUrl.trim() } : {}),
+    ...(payload.defaultModel !== undefined ? { defaultModel: payload.defaultModel } : {}),
+    ...(payload.defaultResolution !== undefined
+      ? { defaultResolution: payload.defaultResolution }
+      : {}),
+    ...(payload.verify !== undefined ? { verify: payload.verify } : {}),
+  };
+  return jsonFetch<HeyGenConfigUpdateResponse>('/api/heygen/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(normalized),
+  });
+}
+
+export async function verifyHeyGenConfig(payload: HeyGenVerifyRequest = {}) {
+  const normalized: HeyGenVerifyRequest = {
+    ...(payload.apiKey !== undefined && payload.apiKey.trim()
+      ? { apiKey: payload.apiKey.trim() }
+      : {}),
+    ...(payload.baseUrl !== undefined && payload.baseUrl.trim()
+      ? { baseUrl: payload.baseUrl.trim() }
+      : {}),
+  };
+  return jsonFetch<HeyGenStatusResponse>('/api/heygen/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(normalized),
+  });
+}
+
+export async function deleteHeyGenConfig() {
+  return jsonFetch<HeyGenConfigDeleteResponse>('/api/heygen/config', {
+    method: 'DELETE',
+  });
+}
+
+export async function getHeyGenPreflight(params?: {
+  durationSec?: number;
+  clipDurations?: number[];
+  model?: HeyGenAvatarModel;
+  resolution?: HeyGenResolution;
+}) {
+  const sp = new URLSearchParams();
+  if (Array.isArray(params?.clipDurations) && params.clipDurations.length > 0) {
+    sp.set(
+      'clipDurations',
+      params.clipDurations
+        .filter((d) => Number.isFinite(d) && d > 0)
+        .map((d) => String(Math.round(d * 100) / 100))
+        .join(','),
+    );
+  }
+  if (
+    typeof params?.durationSec === 'number' &&
+    Number.isFinite(params.durationSec) &&
+    params.durationSec > 0
+  ) {
+    sp.set('durationSec', String(params.durationSec));
+  }
+  if (params?.model) {
+    sp.set('model', params.model);
+  }
+  if (params?.resolution) {
+    sp.set('resolution', params.resolution);
+  }
+  const qs = sp.toString();
+  return jsonFetch<HeyGenPreflightResponse>(`/api/heygen/preflight${qs ? `?${qs}` : ''}`);
+}
+
+export async function listAvatarProfiles(projectId = 'proj_default') {
+  return jsonFetch<{ profiles: AvatarProfileRecord[] }>(
+    `/api/avatar-profiles?projectId=${encodeURIComponent(projectId)}`,
+  );
+}
+
+export async function createAvatarProfile(payload: AvatarProfileCreateRequest) {
+  return jsonFetch<AvatarProfileConfigureResponse>('/api/avatar-profiles', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateAvatarProfile(
+  profileId: string,
+  payload: AvatarProfileUpdateRequest,
+) {
+  return jsonFetch<AvatarProfileConfigureResponse>(
+    `/api/avatar-profiles/${encodeURIComponent(profileId)}`,
+    {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function configureAvatarProfile(
+  profileId: string,
+  options?: { setAsDefault?: boolean },
+) {
+  return jsonFetch<AvatarProfileConfigureResponse>(
+    `/api/avatar-profiles/${encodeURIComponent(profileId)}/configure`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(options ?? {}),
+    },
+  );
+}
+
+export async function setDefaultAvatarProfile(profileId: string) {
+  return jsonFetch<{ profile: AvatarProfileRecord }>(
+    `/api/avatar-profiles/${encodeURIComponent(profileId)}/set-default`,
+    { method: 'POST' },
+  );
+}
+
+export async function deleteAvatarProfile(profileId: string) {
+  return jsonFetch<{ deleted: boolean }>(
+    `/api/avatar-profiles/${encodeURIComponent(profileId)}`,
+    { method: 'DELETE' },
+  );
+}
+
+export async function getAvatarClipsProgress(
+  requestId: string,
+): Promise<AvatarClipsProgress | null> {
+  const res = await fetch(
+    `/api/avatar-clips/progress/${encodeURIComponent(requestId)}`,
+  );
+  if (!res.ok) return null;
+  return (await res.json()) as AvatarClipsProgress;
+}
+
+export interface ProjectRenderOutput {
+  jobId: string;
+  draftRevision: number | null;
+  outputKey: string;
+  downloadUrl: string;
+  localPath: string;
+  exists: boolean;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface ProjectAvatarClipOutput {
+  id: string;
+  name: string;
+  mimeType: string;
+  previewUrl: string;
+  localPath: string;
+  exists: boolean;
+  width: number | null;
+  height: number | null;
+  durationMs: number | null;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface ProjectOutputsResponse {
+  renders: ProjectRenderOutput[];
+  avatarClips: ProjectAvatarClipOutput[];
+  storageDirs: {
+    rendersDir: string;
+    avatarsDir: string;
+    storageRoot: string;
+  };
+}
+
+export async function getLatestDraft(projectId: string) {
+  return jsonFetch<{
+    draft: DraftRecord | null;
+    timeline: Timeline | null;
+    assetUrls: Record<string, ResolvedAssetMedia>;
+  }>(`/api/video-projects/${encodeURIComponent(projectId)}/drafts/latest`);
+}
+
+export function buildStorageDownloadHref(url: string, filename: string): string {
+  const safeName = filename.toLowerCase().endsWith('.mp4')
+    ? filename
+    : `${filename.replace(/\.[^.]+$/, '')}.mp4`;
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}download=1&filename=${encodeURIComponent(safeName)}`;
+}
+
+export async function listProjectOutputs(projectId: string) {
+  return jsonFetch<ProjectOutputsResponse>(
+    `/api/video-projects/${encodeURIComponent(projectId)}/outputs`,
+  );
+}
+
+export async function openLocalFolder(
+  target: 'renders' | 'avatars' | 'avatar-profiles' | 'assets' | 'storage',
+  projectId = 'proj_default',
+) {
+  return jsonFetch<{ opened: boolean; path: string }>('/api/workbench/open-folder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ target, projectId }),
+  });
+}
+
+export interface KaikouStatus {
+  installed: boolean;
+  pythonVersion: string;
+  wpeSupported: boolean;
+  breezeLoaded: boolean;
+  breezeInstalled: boolean;
+  breezeCloudConfigured?: boolean;
+}
+
+export interface KaikouDspStats {
+  durationSec: number;
+  floorDb: number;
+  speechDb: number;
+  snrDb: number;
+  lufs: number | null;
+  peakDb: number;
+  clipped: number;
+  tailDropDb: number;
+  sampleRate: number;
+}
+
+export interface KaikouCleanRefResponse {
+  asset: AssetWithPreview;
+  report: {
+    ok: boolean;
+    before: KaikouDspStats;
+    after: KaikouDspStats;
+    denoised: boolean;
+    wpeApplied: boolean;
+    qualityPass: boolean;
+    warnings: string[];
+  };
+}
+
+export interface KaikouAuditionCandidate {
+  blindLabel: string;
+  sceneKey: string;
+  sceneLabel: string;
+  refAssetId: string;
+  refText: string;
+  auditionAssetId: string;
+  audioUrl: string;
+  durationSec: number;
+  cloudVoiceId?: string | null;
+}
+
+export async function getKaikouStatus() {
+  return jsonFetch<KaikouStatus>('/api/kaikou/status');
+}
+
+export async function kaikouCleanRef(payload: {
+  projectId: string;
+  assetId: string;
+  sceneLabel: string;
+  wpe?: boolean;
+}) {
+  return jsonFetch<KaikouCleanRefResponse>('/api/kaikou/clean-ref', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function kaikouRunAudition(payload: {
+  projectId: string;
+  engine?: 'breeze-local' | 'breeze-api';
+  languageCode?: string;
+  refs: Array<{
+    sceneKey: string;
+    label: string;
+    assetId: string;
+    refText: string;
+  }>;
+  auditionText?: string;
+}) {
+  return jsonFetch<{
+    engine?: 'breeze-local' | 'breeze-api';
+    auditionScript: string;
+    candidates: KaikouAuditionCandidate[];
+  }>('/api/kaikou/audition', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function kaikouCleanupCloudAudition(cloudVoiceIds: string[]) {
+  return jsonFetch<{ deletedIds: string[]; failedIds: string[] }>(
+    '/api/kaikou/audition/cleanup',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cloudVoiceIds }),
+    },
+  );
+}
+
+export interface SavedClonedVoice {
+  id: string;
+  projectId: string;
+  name: string;
+  sceneLabel: string;
+  refAssetId: string;
+  refText: string;
+  refAudioUrl: string | null;
+  auditionAssetId: string | null;
+  auditionAudioUrl: string | null;
+  avatarProfileId: string | null;
+  breezeCloudVoiceId?: string | null;
+  createdAt: string;
+}
+
+export async function listSavedVoices(projectId = 'proj_default') {
+  return jsonFetch<{ voices: SavedClonedVoice[] }>(
+    `/api/kaikou/voices?projectId=${encodeURIComponent(projectId)}`,
+  );
+}
+
+export async function saveClonedVoice(payload: {
+  projectId: string;
+  name: string;
+  sceneLabel: string;
+  refAssetId: string;
+  refText: string;
+  auditionAssetId?: string | null;
+  avatarProfileId?: string | null;
+  breezeCloudVoiceId?: string | null;
+  discardCloudVoiceIds?: string[];
+}) {
+  return jsonFetch<{
+    voice: SavedClonedVoice;
+    updatedProfile: AvatarProfileRecord | null;
+    discardedCloudVoiceIds?: string[];
+  }>('/api/kaikou/voices', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function syncSavedVoiceToBreezeCloud(
+  voiceId: string,
+  languageCode = 'zh',
+) {
+  return jsonFetch<{
+    synced: boolean;
+    breezeCloudVoiceId: string;
+    cloudVoice: BreezeCloudVoice;
+  }>(`/api/kaikou/voices/${encodeURIComponent(voiceId)}/sync-cloud`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ languageCode }),
+  });
+}
+
+export async function deleteSavedVoice(voiceId: string, deleteCloud = false) {
+  const qs = deleteCloud ? '?deleteCloud=true' : '';
+  return jsonFetch<{ deleted: boolean; cloudDeleted?: boolean }>(
+    `/api/kaikou/voices/${encodeURIComponent(voiceId)}${qs}`,
+    { method: 'DELETE' },
+  );
+}
+
+// Breeze Cloud API client helpers (HeyGen parity + Voice Library / Design / Clone)
+
+export async function getBreezeCloudStatus() {
+  return jsonFetch<BreezeCloudStatusResponse>('/api/breeze-cloud/status');
+}
+
+export async function updateBreezeCloudConfig(payload: BreezeCloudConfigUpdateRequest) {
+  const normalized: BreezeCloudConfigUpdateRequest = {
+    ...(payload.apiKey !== undefined && payload.apiKey.trim()
+      ? { apiKey: payload.apiKey.trim() }
+      : {}),
+    ...(payload.baseUrl !== undefined ? { baseUrl: payload.baseUrl.trim() } : {}),
+    ...(payload.defaultModel !== undefined ? { defaultModel: payload.defaultModel } : {}),
+    ...(payload.defaultVoiceId !== undefined
+      ? { defaultVoiceId: payload.defaultVoiceId.trim() }
+      : {}),
+    ...(payload.verify !== undefined ? { verify: payload.verify } : {}),
+  };
+  return jsonFetch<BreezeCloudConfigUpdateResponse>('/api/breeze-cloud/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(normalized),
+  });
+}
+
+export async function verifyBreezeCloudConfig(payload: BreezeCloudVerifyRequest = {}) {
+  const normalized: BreezeCloudVerifyRequest = {
+    ...(payload.apiKey !== undefined && payload.apiKey.trim()
+      ? { apiKey: payload.apiKey.trim() }
+      : {}),
+    ...(payload.baseUrl !== undefined && payload.baseUrl.trim()
+      ? { baseUrl: payload.baseUrl.trim() }
+      : {}),
+  };
+  return jsonFetch<BreezeCloudStatusResponse>('/api/breeze-cloud/verify', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(normalized),
+  });
+}
+
+export async function deleteBreezeCloudConfig() {
+  return jsonFetch<BreezeCloudConfigDeleteResponse>('/api/breeze-cloud/config', {
+    method: 'DELETE',
+  });
+}
+
+export async function getBreezeCloudPreflight(params?: {
+  text?: string;
+  modelId?: BreezeCloudModelId;
+}) {
+  const sp = new URLSearchParams();
+  if (params?.text) sp.set('text', params.text);
+  if (params?.modelId) sp.set('modelId', params.modelId);
+  const qs = sp.toString();
+  return jsonFetch<BreezeCloudPreflightResponse>(
+    `/api/breeze-cloud/preflight${qs ? `?${qs}` : ''}`,
+  );
+}
+
+export async function listBreezeCloudVoices(params?: {
+  search?: string;
+  languageCode?: string;
+  primaryCategoryCode?: string;
+  gender?: string;
+  accent?: string;
+  voiceType?: 'all' | 'default' | 'personal';
+  sort?: string;
+  sortDirection?: 'asc' | 'desc';
+  page?: number;
+  pageSize?: number;
+  favoritesOnly?: boolean;
+  refresh?: boolean;
+}) {
+  const sp = new URLSearchParams();
+  if (params?.search) sp.set('search', params.search);
+  if (params?.languageCode) sp.set('languageCode', params.languageCode);
+  if (params?.primaryCategoryCode) sp.set('primaryCategoryCode', params.primaryCategoryCode);
+  if (params?.gender) sp.set('gender', params.gender);
+  if (params?.accent) sp.set('accent', params.accent);
+  if (params?.voiceType) sp.set('voiceType', params.voiceType);
+  if (params?.sort) sp.set('sort', params.sort);
+  if (params?.sortDirection) sp.set('sortDirection', params.sortDirection);
+  if (params?.page) sp.set('page', String(params.page));
+  if (params?.pageSize) sp.set('pageSize', String(params.pageSize));
+  if (params?.favoritesOnly) sp.set('favoritesOnly', 'true');
+  if (params?.refresh) sp.set('refresh', 'true');
+  const qs = sp.toString();
+  return jsonFetch<BreezeCloudVoiceListResponse>(
+    `/api/breeze-cloud/voices${qs ? `?${qs}` : ''}`,
+  );
+}
+
+export async function createBreezeCloudDesignPreview(payload: {
+  voiceDescription: string;
+  text?: string;
+  modelId?: BreezeCloudModelId;
+  languageCode?: string;
+  guidanceScale?: number;
+  previewCount?: number;
+}) {
+  return jsonFetch<BreezeCloudDesignPreviewResponse>(
+    '/api/breeze-cloud/voices/design-preview',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function createBreezeCloudClonePreview(payload: {
+  projectId: string;
+  assetId: string;
+  name?: string;
+  description?: string;
+  referenceLanguageCode?: 'zh';
+  removeBackgroundNoise?: boolean;
+}) {
+  return jsonFetch<BreezeCloudClonePreviewResponse>(
+    '/api/breeze-cloud/voices/clone-preview',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function saveBreezeCloudVoice(payload: {
+  generatedVoiceId: string;
+  voiceName: string;
+  voiceDescription?: string;
+  languageCode?: string;
+  gender?: 'male' | 'female' | 'neutral' | null;
+  age?: 'child' | 'young' | 'middle_aged' | 'old' | null;
+  tone?: string[];
+  accent?: string | null;
+  tags?: string[];
+}) {
+  return jsonFetch<{ voice: BreezeCloudVoice }>('/api/breeze-cloud/voices/save', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function deleteBreezeCloudVoice(voiceId: string) {
+  return jsonFetch<{ deleted: boolean }>(
+    `/api/breeze-cloud/voices/${encodeURIComponent(voiceId)}`,
+    { method: 'DELETE' },
+  );
+}

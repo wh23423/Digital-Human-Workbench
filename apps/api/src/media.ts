@@ -1,0 +1,243 @@
+import { execFile } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
+
+export interface MediaProbeResult {
+  width: number | null;
+  height: number | null;
+  durationMs: number | null;
+  fps: number | null;
+  videoCodec: string | null;
+  audioCodec: string | null;
+  sizeBytes: number;
+  sha256: string;
+}
+
+export function computeFileSha256(filePath: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+}
+
+function parseFrameRate(rateStr?: string): number | null {
+  if (!rateStr || rateStr === '0/0') return null;
+  const parts = rateStr.split('/');
+  if (parts.length === 2) {
+    const num = Number(parts[0]);
+    const den = Number(parts[1]);
+    if (den > 0 && Number.isFinite(num / den)) {
+      return Math.round((num / den) * 100) / 100;
+    }
+  }
+  const n = Number(rateStr);
+  return Number.isFinite(n) ? n : null;
+}
+
+export async function probeMedia(filePath: string): Promise<MediaProbeResult> {
+  const stat = fs.statSync(filePath);
+  const sha256 = await computeFileSha256(filePath);
+
+  const { stdout } = await execFileAsync('ffprobe', [
+    '-v',
+    'quiet',
+    '-print_format',
+    'json',
+    '-show_format',
+    '-show_streams',
+    filePath,
+  ]);
+
+  const parsed = JSON.parse(stdout) as {
+    format?: { duration?: string };
+    streams?: Array<{
+      codec_type?: string;
+      codec_name?: string;
+      width?: number;
+      height?: number;
+      r_frame_rate?: string;
+      duration?: string;
+    }>;
+  };
+
+  const videoStream = parsed.streams?.find((s) => s.codec_type === 'video');
+  const audioStream = parsed.streams?.find((s) => s.codec_type === 'audio');
+
+  const durationSecStr =
+    parsed.format?.duration || videoStream?.duration || audioStream?.duration;
+  const durationMs = durationSecStr
+    ? Math.round(Number(durationSecStr) * 1000)
+    : null;
+
+  return {
+    width: videoStream?.width ?? null,
+    height: videoStream?.height ?? null,
+    durationMs: Number.isFinite(durationMs) ? durationMs : null,
+    fps: parseFrameRate(videoStream?.r_frame_rate),
+    videoCodec: videoStream?.codec_name ?? null,
+    audioCodec: audioStream?.codec_name ?? null,
+    sizeBytes: stat.size,
+    sha256,
+  };
+}
+
+export async function sliceAudio(
+  inputPath: string,
+  outputPath: string,
+  startSec: number,
+  durationSec: number,
+  tailPadSec = 0.4,
+): Promise<void> {
+  // Clamp tail silence pad so we never push a <=60s clip over HeyGen's 60s limit
+  const safePad =
+    tailPadSec > 0 && durationSec < 60
+      ? Math.min(tailPadSec, Math.max(0, 59.9 - durationSec))
+      : 0;
+  const args = [
+    '-y',
+    '-ss',
+    startSec.toFixed(3),
+    '-t',
+    durationSec.toFixed(3),
+    '-i',
+    inputPath,
+  ];
+  if (safePad > 0.02) {
+    args.push('-af', `apad=pad_dur=${safePad.toFixed(3)}`);
+  }
+  args.push(
+    '-acodec',
+    'pcm_s16le',
+    '-ar',
+    '44100',
+    '-ac',
+    '1',
+    outputPath,
+  );
+  await execFileAsync('ffmpeg', args);
+}
+
+export async function normalizeAvatarVideo(
+  filePath: string,
+  targetFps = 30,
+): Promise<void> {
+  let probe: Awaited<ReturnType<typeof probeMedia>>;
+  try {
+    probe = await probeMedia(filePath);
+  } catch {
+    return;
+  }
+  if (!probe.videoCodec || !probe.durationMs || probe.durationMs < 300) {
+    return;
+  }
+
+  const durSec = probe.durationMs / 1000;
+  const fadeDur = Math.min(0.15, Math.max(0.05, durSec * 0.05));
+  const fadeStart = Math.max(0, durSec - fadeDur);
+  const tmpPath = `${filePath}.norm.mp4`;
+
+  try {
+    const args = [
+      '-y',
+      '-i',
+      filePath,
+      '-r',
+      String(targetFps),
+      '-c:v',
+      'libx264',
+      '-preset',
+      'fast',
+      '-crf',
+      '20',
+      '-pix_fmt',
+      'yuv420p',
+      '-movflags',
+      '+faststart',
+    ];
+    if (probe.audioCodec) {
+      args.push(
+        '-af',
+        `afade=t=out:st=${fadeStart.toFixed(3)}:d=${fadeDur.toFixed(3)}`,
+        '-c:a',
+        'aac',
+        '-b:a',
+        '128k',
+      );
+    } else {
+      args.push('-an');
+    }
+    args.push(tmpPath);
+    await execFileAsync('ffmpeg', args);
+    if (fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
+      fs.renameSync(tmpPath, filePath);
+    }
+  } catch {
+    if (fs.existsSync(tmpPath)) {
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+  }
+}
+
+export async function generateLocalAvatarClip(options: {
+  portraitPath: string;
+  isVideoPortrait: boolean;
+  durationMs: number;
+  outputPath: string;
+}): Promise<void> {
+  const durationSec = Math.max(0.5, options.durationMs / 1000);
+  const totalFrames = Math.max(15, Math.ceil(durationSec * 30));
+
+  if (options.isVideoPortrait) {
+    await execFileAsync('ffmpeg', [
+      '-y',
+      '-stream_loop',
+      '-1',
+      '-i',
+      options.portraitPath,
+      '-t',
+      durationSec.toFixed(3),
+      '-vf',
+      'scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,fps=30,format=yuv420p',
+      '-an',
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-pix_fmt',
+      'yuv420p',
+      options.outputPath,
+    ]);
+    return;
+  }
+
+  // Image portrait -> subtle zoom/breathing motion 1080x1920 30fps silent H.264 MP4
+  await execFileAsync('ffmpeg', [
+    '-y',
+    '-loop',
+    '1',
+    '-i',
+    options.portraitPath,
+    '-t',
+    durationSec.toFixed(3),
+    '-vf',
+    `scale=1200:2133:force_original_aspect_ratio=increase,crop=1200:2133,zoompan=z='1+0.04*sin(on/${totalFrames}*PI)':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':d=1:s=1080x1920:fps=30,format=yuv420p`,
+    '-an',
+    '-c:v',
+    'libx264',
+    '-preset',
+    'veryfast',
+    '-pix_fmt',
+    'yuv420p',
+    options.outputPath,
+  ]);
+}

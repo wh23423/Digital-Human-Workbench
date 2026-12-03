@@ -1,0 +1,16 @@
+node_modules/
+dist/
+dist-exe/
+apps/launcher/target/
+kaikou-voice/
+.impeccable/
+.env
+.env.local
+.env.*.local
+*.tsbuildinfo
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
+{p.kill()
+{}

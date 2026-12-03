@@ -1,0 +1,19 @@
+{
+  "name": "digital-human-workbench",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev:api": "pnpm --filter @dh/api dev",
+    "dev:worker": "pnpm --filter @dh/render-worker dev",
+    "dev:web": "pnpm --filter @dh/web dev",
+    "typecheck": "pnpm -r typecheck",
+    "build": "pnpm --filter @dh/shared build && pnpm --filter @dh/templates build && pnpm --filter @dh/api build && pnpm --filter @dh/render-worker build && pnpm --filter @dh/web build",
+    "setup:browser": "pnpm --filter @dh/render-worker setup:browser",
+    "smoke-test": "node scripts/smoke-test.mjs"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}

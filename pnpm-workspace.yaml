@@ -1,0 +1,34 @@
+packages:
+  - "packages/*"
+  - "apps/*"
+onlyBuiltDependencies:
+  - esbuild
+minimumReleaseAgeExclude:
+  - '@remotion/bundler@4.0.548'
+  - '@remotion/captions@4.0.548'
+  - '@remotion/codemods@4.0.548'
+  - '@remotion/compositor-darwin-arm64@4.0.548'
+  - '@remotion/compositor-darwin-x64@4.0.548'
+  - '@remotion/compositor-linux-arm64-gnu@4.0.548'
+  - '@remotion/compositor-linux-arm64-musl@4.0.548'
+  - '@remotion/compositor-linux-x64-gnu@4.0.548'
+  - '@remotion/compositor-linux-x64-musl@4.0.548'
+  - '@remotion/compositor-win32-x64-msvc@4.0.548'
+  - '@remotion/effects@4.0.548'
+  - '@remotion/elevenlabs@4.0.548'
+  - '@remotion/licensing@4.0.548'
+  - '@remotion/media-utils@4.0.548'
+  - '@remotion/media@4.0.548'
+  - '@remotion/openai-whisper@4.0.548'
+  - '@remotion/paths@4.0.548'
+  - '@remotion/player@4.0.548'
+  - '@remotion/renderer@4.0.548'
+  - '@remotion/sdk@4.0.548'
+  - '@remotion/streaming@4.0.548'
+  - '@remotion/studio-protocol@4.0.548'
+  - '@remotion/studio-shared@4.0.548'
+  - '@remotion/studio@4.0.548'
+  - '@remotion/timeline-utils@4.0.548'
+  - '@remotion/web-renderer@4.0.548'
+  - '@remotion/zod-types@4.0.548'
+  - remotion@4.0.548

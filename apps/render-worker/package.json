@@ -1,0 +1,27 @@
+{
+  "name": "@dh/render-worker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "setup:browser": "tsx src/setup-browser.ts"
+  },
+  "dependencies": {
+    "@dh/shared": "workspace:*",
+    "@dh/templates": "workspace:*",
+    "@remotion/bundler": "4.0.548",
+    "@remotion/renderer": "4.0.548",
+    "dotenv": "^16.4.7",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.3"
+  }
+}

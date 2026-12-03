@@ -1,0 +1,260 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import express from 'express';
+import { config } from './config.js';
+
+interface SignedTokenPayload {
+  op: 'upload' | 'download';
+  key: string;
+  exp: number;
+}
+
+function base64UrlEncode(buf: Buffer | string): string {
+  return Buffer.from(buf)
+    .toString('base64')
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/g, '');
+}
+
+function base64UrlDecode(str: string): Buffer {
+  const padded = str.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((str.length + 3) % 4);
+  return Buffer.from(padded, 'base64');
+}
+
+export function signStorageToken(
+  op: 'upload' | 'download',
+  storageKey: string,
+  expiresInSec = 900,
+): string {
+  const payload: SignedTokenPayload = {
+    op,
+    key: storageKey,
+    exp: Math.floor(Date.now() / 1000) + expiresInSec,
+  };
+  const encoded = base64UrlEncode(JSON.stringify(payload));
+  const sig = base64UrlEncode(
+    crypto
+      .createHmac('sha256', config.storageSigningSecret)
+      .update(encoded)
+      .digest(),
+  );
+  return `${encoded}.${sig}`;
+}
+
+export function verifyStorageToken(
+  token: string,
+  expectedOp: 'upload' | 'download',
+): SignedTokenPayload | null {
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [encoded, sig] = parts;
+  const expectedSig = base64UrlEncode(
+    crypto
+      .createHmac('sha256', config.storageSigningSecret)
+      .update(encoded)
+      .digest(),
+  );
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (
+    sigBuf.length !== expectedBuf.length ||
+    !crypto.timingSafeEqual(sigBuf, expectedBuf)
+  ) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(base64UrlDecode(encoded).toString('utf8')) as SignedTokenPayload;
+    if (payload.op !== expectedOp) return null;
+    if (payload.exp < Math.floor(Date.now() / 1000)) return null;
+    return payload;
+  } catch {
+    return null;
+  }
+}
+
+export function resolveStoragePath(storageKey: string): string {
+  const normalized = storageKey.replace(/^\/+/, '').replace(/\.\./g, '');
+  const full = path.resolve(config.storageDir, normalized);
+  const root = path.resolve(config.storageDir);
+  if (full !== root && !full.startsWith(root + path.sep)) {
+    throw new Error('Invalid storage key');
+  }
+  return full;
+}
+
+export function createUploadUrl(storageKey: string, expiresInSec = 900): string {
+  const token = signStorageToken('upload', storageKey, expiresInSec);
+  return `${config.publicApiBase}/storage/upload/${token}`;
+}
+
+export function createDownloadUrl(storageKey: string, expiresInSec = 900): string {
+  const token = signStorageToken('download', storageKey, expiresInSec);
+  return `${config.publicApiBase}/storage/download/${token}`;
+}
+
+function guessMimeType(filePath: string): string {
+  const ext = path.extname(filePath).toLowerCase();
+  switch (ext) {
+    case '.mp4':
+      return 'video/mp4';
+    case '.webm':
+      return 'video/webm';
+    case '.mov':
+      return 'video/quicktime';
+    case '.wav':
+      return 'audio/wav';
+    case '.mp3':
+      return 'audio/mpeg';
+    case '.m4a':
+      return 'audio/mp4';
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.webp':
+      return 'image/webp';
+    default:
+      return 'application/octet-stream';
+  }
+}
+
+export const storageRouter: express.Router = express.Router();
+
+storageRouter.put('/upload/:token', (req, res) => {
+  const payload = verifyStorageToken(req.params.token, 'upload');
+  if (!payload) {
+    res.status(403).json({ error: 'Invalid or expired upload token' });
+    return;
+  }
+
+  const destPath = resolveStoragePath(payload.key);
+  fs.mkdirSync(path.dirname(destPath), { recursive: true });
+
+  const hash = crypto.createHash('sha256');
+  let sizeBytes = 0;
+  let aborted = false;
+  const writeStream = fs.createWriteStream(destPath);
+
+  const cleanupPartial = () => {
+    aborted = true;
+    writeStream.destroy();
+    try {
+      if (fs.existsSync(destPath)) {
+        fs.rmSync(destPath, { force: true });
+      }
+    } catch {
+      // ignore cleanup errors
+    }
+  };
+
+  req.on('aborted', cleanupPartial);
+  req.on('error', cleanupPartial);
+
+  req.on('data', (chunk: Buffer) => {
+    sizeBytes += chunk.length;
+    hash.update(chunk);
+  });
+
+  req.pipe(writeStream);
+
+  writeStream.on('finish', () => {
+    if (aborted || res.headersSent) return;
+    res.status(200).json({
+      storageKey: payload.key,
+      sizeBytes,
+      sha256: hash.digest('hex'),
+    });
+  });
+
+  writeStream.on('error', (err) => {
+    if (aborted || res.headersSent) return;
+    res.status(500).json({ error: err.message });
+  });
+});
+
+function sanitizeDownloadFilename(raw: string | undefined, fallbackPath: string): string {
+  const realExt = path.extname(fallbackPath).toLowerCase() || '.bin';
+  const fallbackBase = path.basename(fallbackPath);
+  if (!raw || !raw.trim()) return fallbackBase;
+  const cleaned = raw
+    .replace(/[\r\n]/g, '')
+    .replace(/[\\/:*?"<>|]+/g, '_')
+    .trim();
+  if (!cleaned) return fallbackBase;
+  const hasRealExt = cleaned.toLowerCase().endsWith(realExt);
+  return hasRealExt ? cleaned : `${cleaned.replace(/\.[^.]+$/, '')}${realExt}`;
+}
+
+function buildContentDisposition(mode: 'inline' | 'attachment', filename: string): string {
+  const ext = path.extname(filename) || '.bin';
+  const asciiFallback =
+    filename
+      .replace(/[^\x20-\x7E]/g, '_')
+      .replace(/["\\]/g, '_')
+      .replace(/^_+$/, '') || `download${ext}`;
+  const safeAscii = asciiFallback.toLowerCase().endsWith(ext.toLowerCase())
+    ? asciiFallback
+    : `download${ext}`;
+  const encoded = encodeURIComponent(filename).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`,
+  );
+  return `${mode}; filename="${safeAscii}"; filename*=UTF-8''${encoded}`;
+}
+
+storageRouter.get('/download/:token', (req, res) => {
+  const payload = verifyStorageToken(req.params.token, 'download');
+  if (!payload) {
+    res.status(403).json({ error: 'Invalid or expired download token' });
+    return;
+  }
+
+  const filePath = resolveStoragePath(payload.key);
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Object not found' });
+    return;
+  }
+
+  const stat = fs.statSync(filePath);
+  const total = stat.size;
+  const contentType = guessMimeType(filePath);
+  const rangeHeader = req.headers.range;
+  const forceDownload = req.query.download === '1' || req.query.download === 'true';
+  const requestedName =
+    typeof req.query.filename === 'string' ? req.query.filename : undefined;
+  const downloadName = sanitizeDownloadFilename(requestedName, filePath);
+
+  res.setHeader('Accept-Ranges', 'bytes');
+  res.setHeader('Content-Type', contentType);
+  res.setHeader(
+    'Content-Disposition',
+    buildContentDisposition(forceDownload ? 'attachment' : 'inline', downloadName),
+  );
+  res.setHeader('Cache-Control', 'private, max-age=60');
+
+  if (rangeHeader) {
+    const match = /bytes=(\d+)-(\d*)/.exec(rangeHeader);
+    if (!match) {
+      res.status(416).end();
+      return;
+    }
+    const start = Number(match[1]);
+    const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+    if (start >= total || start > end) {
+      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+      return;
+    }
+    res.status(206);
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
+    res.setHeader('Content-Length', String(end - start + 1));
+    fs.createReadStream(filePath, { start, end }).pipe(res);
+    return;
+  }
+
+  res.status(200);
+  res.setHeader('Content-Length', String(total));
+  fs.createReadStream(filePath).pipe(res);
+});

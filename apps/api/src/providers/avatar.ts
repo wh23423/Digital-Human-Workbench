@@ -1,0 +1,500 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type {
+  AssetRecord,
+  AvatarChannel,
+  HeyGenAvatarModel,
+  HeyGenResolution,
+} from '@dh/shared';
+import { config } from '../config.js';
+import { db } from '../db.js';
+import {
+  generateLocalAvatarClip,
+  normalizeAvatarVideo,
+  probeMedia,
+  sliceAudio,
+} from '../media.js';
+import { createDownloadUrl, resolveStoragePath } from '../storage.js';
+import {
+  generateHeyGenDirectAvatarClip,
+  getHeyGenConfig,
+  hasEffectiveHeyGenKey,
+} from './heygen.js';
+
+export type ResolvedAvatarChannel = Exclude<AvatarChannel, 'auto'>;
+
+export class AvatarProviderError extends Error {
+  statusCode: number;
+  code: string;
+  channel: ResolvedAvatarChannel;
+
+  constructor(
+    statusCode: number,
+    code: string,
+    message: string,
+    channel: ResolvedAvatarChannel,
+  ) {
+    super(message);
+    this.name = 'AvatarProviderError';
+    this.statusCode = statusCode;
+    this.code = code;
+    this.channel = channel;
+  }
+}
+
+export interface AvatarClipRequest {
+  projectId: string;
+  portraitAsset: AssetRecord;
+  narrationAsset: AssetRecord;
+  startFrame: number;
+  endFrame: number;
+  fps: number;
+  channel?: AvatarChannel;
+  model?: HeyGenAvatarModel | string;
+  resolution?: HeyGenResolution | string;
+  performancePrompt?: string;
+  heygenAssetId?: string | null;
+  onHeyGenAssetIdResolved?: (assetId: string) => void;
+}
+
+export interface AvatarClipResult {
+  assetId: string;
+  cached: boolean;
+  provider: string;
+  providerJobId?: string | null;
+  channelUsed: ResolvedAvatarChannel;
+  durationMs: number;
+}
+
+async function tryFalHeyGenAvatar(params: {
+  portraitAsset: AssetRecord;
+  slicePath: string;
+  outputPath: string;
+}): Promise<{ ok: boolean; providerJobId?: string; error?: string }> {
+  if (!config.falKey) {
+    return { ok: false, error: 'FAL_KEY is not configured' };
+  }
+  try {
+    const isLocalBase = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::|\/|$)/i.test(
+      config.publicApiBase,
+    );
+    let portraitUrl: string;
+    if (isLocalBase) {
+      const portraitAbsPath = resolveStoragePath(params.portraitAsset.storageKey);
+      const imgBase64 = fs.readFileSync(portraitAbsPath).toString('base64');
+      const imgMime = params.portraitAsset.mimeType || 'image/png';
+      portraitUrl = `data:${imgMime};base64,${imgBase64}`;
+    } else {
+      portraitUrl = createDownloadUrl(params.portraitAsset.storageKey, 1800);
+    }
+    const audioBase64 = fs.readFileSync(params.slicePath).toString('base64');
+    const audioDataUrl = `data:audio/wav;base64,${audioBase64}`;
+
+    const submitResp = await fetch(
+      'https://queue.fal.run/fal-ai/heygen/avatar-6/turbo/image-to-video',
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Key ${config.falKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          image_url: portraitUrl,
+          audio_url: audioDataUrl,
+          resolution: '1080p',
+        }),
+      },
+    );
+    if (!submitResp.ok) {
+      return {
+        ok: false,
+        error: `fal-heygen submit failed with HTTP ${submitResp.status}`,
+      };
+    }
+    const queued = (await submitResp.json()) as {
+      request_id?: string;
+      status_url?: string;
+      response_url?: string;
+    };
+    const requestId = queued.request_id;
+    if (!queued.status_url || !queued.response_url) {
+      return {
+        ok: false,
+        providerJobId: requestId,
+        error: 'fal-heygen response missing status_url or response_url',
+      };
+    }
+
+    for (let i = 0; i < 90; i++) {
+      await new Promise((r) => setTimeout(r, 3000));
+      const stResp = await fetch(queued.status_url, {
+        headers: { Authorization: `Key ${config.falKey}` },
+      });
+      if (!stResp.ok) continue;
+      const st = (await stResp.json()) as { status?: string };
+      if (st.status === 'COMPLETED') {
+        const resResp = await fetch(queued.response_url, {
+          headers: { Authorization: `Key ${config.falKey}` },
+        });
+        if (!resResp.ok) {
+          return {
+            ok: false,
+            providerJobId: requestId,
+            error: `fal-heygen result fetch failed with HTTP ${resResp.status}`,
+          };
+        }
+        const resJson = (await resResp.json()) as { video?: { url?: string } };
+        if (!resJson.video?.url) {
+          return {
+            ok: false,
+            providerJobId: requestId,
+            error: 'fal-heygen completed without video.url',
+          };
+        }
+        const videoResp = await fetch(resJson.video.url);
+        if (!videoResp.ok) {
+          return {
+            ok: false,
+            providerJobId: requestId,
+            error: `fal-heygen video download failed with HTTP ${videoResp.status}`,
+          };
+        }
+        fs.writeFileSync(
+          params.outputPath,
+          Buffer.from(await videoResp.arrayBuffer()),
+        );
+        return { ok: true, providerJobId: requestId };
+      }
+      if (st.status === 'FAILED') {
+        return {
+          ok: false,
+          providerJobId: requestId,
+          error: 'fal-heygen job reported FAILED status',
+        };
+      }
+    }
+    return {
+      ok: false,
+      providerJobId: requestId,
+      error: 'fal-heygen job polling timed out',
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+function buildCacheKey(params: {
+  portraitAsset: AssetRecord;
+  audioSliceSha256: string;
+  model: string;
+  resolution: string;
+  performancePrompt: string;
+  channel: ResolvedAvatarChannel;
+}): string {
+  return crypto
+    .createHash('sha256')
+    .update(
+      [
+        params.portraitAsset.id,
+        params.portraitAsset.sha256,
+        params.audioSliceSha256,
+        params.model,
+        params.resolution,
+        params.performancePrompt,
+        params.channel,
+      ].join('|'),
+    )
+    .digest('hex');
+}
+
+function findCachedClip(cacheKey: string):
+  | {
+      asset_id: string;
+      provider: string;
+      provider_job_id: string | null;
+      duration_ms: number | null;
+    }
+  | undefined {
+  return db
+    .prepare(
+      `SELECT c.asset_id, c.provider, c.provider_job_id, a.duration_ms
+       FROM avatar_clip_cache c
+       JOIN assets a ON a.id = c.asset_id
+       WHERE c.cache_key = ? AND a.status = 'ready'`,
+    )
+    .get(cacheKey) as
+    | {
+        asset_id: string;
+        provider: string;
+        provider_job_id: string | null;
+        duration_ms: number | null;
+      }
+    | undefined;
+}
+
+const inFlightAvatarClips = new Map<string, Promise<AvatarClipResult>>();
+
+export async function getOrCreateAvatarClip(
+  req: AvatarClipRequest,
+): Promise<AvatarClipResult> {
+  const requestedChannel: AvatarChannel = req.channel || 'auto';
+  const heygenCfg = getHeyGenConfig();
+  const heygenModel: HeyGenAvatarModel =
+    req.model === 'heygen-avatar-6'
+      ? 'heygen-avatar-6'
+      : req.model === 'heygen-avatar-6-turbo'
+        ? 'heygen-avatar-6-turbo'
+        : heygenCfg.defaultModel;
+  const heygenResolution: HeyGenResolution =
+    req.resolution === '2k'
+      ? '2k'
+      : req.resolution === '1080p'
+        ? '1080p'
+        : heygenCfg.defaultResolution;
+
+  const startSec = req.startFrame / req.fps;
+  const durationSec = (req.endFrame - req.startFrame) / req.fps;
+  const durationMs = Math.max(500, Math.round(durationSec * 1000));
+
+  const narrationPath = resolveStoragePath(req.narrationAsset.storageKey);
+  const portraitPath = resolveStoragePath(req.portraitAsset.storageKey);
+
+  const sliceTempDir = path.join(config.tempDir, 'avatar-slices');
+  fs.mkdirSync(sliceTempDir, { recursive: true });
+  const slicePath = path.join(
+    sliceTempDir,
+    `slice_${crypto.randomUUID().slice(0, 12)}.wav`,
+  );
+
+  try {
+    await sliceAudio(narrationPath, slicePath, startSec, durationSec);
+    const sliceBuf = fs.readFileSync(slicePath);
+    const audioSliceSha256 = crypto
+      .createHash('sha256')
+      .update(sliceBuf)
+      .digest('hex');
+
+    const isExplicit = requestedChannel !== 'auto';
+    let candidates: ResolvedAvatarChannel[];
+    if (requestedChannel === 'heygen-direct') {
+      candidates = ['heygen-direct'];
+    } else if (requestedChannel === 'fal-heygen') {
+      candidates = ['fal-heygen'];
+    } else if (requestedChannel === 'local-ffmpeg') {
+      candidates = ['local-ffmpeg'];
+    } else {
+      candidates = [];
+      if (hasEffectiveHeyGenKey()) {
+        candidates.push('heygen-direct');
+      }
+      if (config.falKey) {
+        candidates.push('fal-heygen');
+      }
+      candidates.push('local-ffmpeg');
+    }
+
+    const getModelResForChannel = (
+      ch: ResolvedAvatarChannel,
+    ): { model: string; resolution: string } => {
+      if (ch === 'heygen-direct') {
+        return { model: heygenModel, resolution: heygenResolution };
+      }
+      return {
+        model: req.model || 'heygen-avatar-6-turbo',
+        resolution: req.resolution || '1080p',
+      };
+    };
+
+    const makeCacheKey = (ch: ResolvedAvatarChannel): string => {
+      const { model, resolution } = getModelResForChannel(ch);
+      return buildCacheKey({
+        portraitAsset: req.portraitAsset,
+        audioSliceSha256,
+        model,
+        resolution,
+        performancePrompt: req.performancePrompt || '',
+        channel: ch,
+      });
+    };
+
+    const primaryChannel = candidates[0];
+    const primaryCacheKey = makeCacheKey(primaryChannel);
+    const inFlightKey = `${isExplicit ? 'explicit' : 'auto'}:${primaryCacheKey}`;
+
+    const primaryCached = findCachedClip(primaryCacheKey);
+    if (primaryCached) {
+      return {
+        assetId: primaryCached.asset_id,
+        cached: true,
+        provider: primaryCached.provider,
+        providerJobId: primaryCached.provider_job_id ?? null,
+        channelUsed: primaryChannel,
+        durationMs: primaryCached.duration_ms ?? durationMs,
+      };
+    }
+
+    const inFlight = inFlightAvatarClips.get(inFlightKey);
+    if (inFlight) {
+      const result = await inFlight;
+      return {
+        ...result,
+        cached: true,
+      };
+    }
+
+    const workPromise = (async (): Promise<AvatarClipResult> => {
+      for (const candidate of candidates) {
+        const cacheKey = makeCacheKey(candidate);
+
+        const cachedRow = findCachedClip(cacheKey);
+        if (cachedRow) {
+          return {
+            assetId: cachedRow.asset_id,
+            cached: true,
+            provider: cachedRow.provider,
+            providerJobId: cachedRow.provider_job_id ?? null,
+            channelUsed: candidate,
+            durationMs: cachedRow.duration_ms ?? durationMs,
+          };
+        }
+
+        const assetId = `avt_${crypto.randomUUID().slice(0, 12)}`;
+        const storageKey = `projects/${req.projectId}/avatars/${assetId}.mp4`;
+        const outputPath = resolveStoragePath(storageKey);
+        fs.mkdirSync(path.dirname(outputPath), { recursive: true });
+
+        let provider = 'local-ffmpeg-avatar';
+        let providerJobId: string | null = null;
+
+        try {
+          if (candidate === 'heygen-direct') {
+            const directRes = await generateHeyGenDirectAvatarClip({
+              cacheKey,
+              portraitPath,
+              portraitMimeType: req.portraitAsset.mimeType,
+              portraitName: req.portraitAsset.name,
+              audioSlicePath: slicePath,
+              durationSec,
+              outputPath,
+              model: heygenModel,
+              resolution: heygenResolution,
+              motionPrompt: req.performancePrompt,
+              existingImageAssetId: req.heygenAssetId ?? undefined,
+              onImageAssetIdResolved: req.onHeyGenAssetIdResolved,
+            });
+            provider = directRes.provider;
+            providerJobId = directRes.providerJobId;
+            await normalizeAvatarVideo(outputPath, req.fps || 30);
+          } else if (candidate === 'fal-heygen') {
+            if (!config.falKey) {
+              throw new AvatarProviderError(
+                400,
+                'fal_unconfigured',
+                'FAL_KEY is not configured for fal-heygen channel',
+                'fal-heygen',
+              );
+            }
+            const falRes = await tryFalHeyGenAvatar({
+              portraitAsset: req.portraitAsset,
+              slicePath,
+              outputPath,
+            });
+            if (!falRes.ok) {
+              throw new AvatarProviderError(
+                502,
+                'fal_heygen_failed',
+                falRes.error || 'fal-heygen avatar generation failed',
+                'fal-heygen',
+              );
+            }
+            provider = 'heygen-avatar-6-turbo-fal';
+            providerJobId = falRes.providerJobId ?? null;
+            await normalizeAvatarVideo(outputPath, req.fps || 30);
+          } else {
+            await generateLocalAvatarClip({
+              portraitPath,
+              isVideoPortrait: req.portraitAsset.mimeType.startsWith('video/'),
+              durationMs,
+              outputPath,
+            });
+            provider = 'local-ffmpeg-avatar';
+          }
+        } catch (err) {
+          if (fs.existsSync(outputPath)) {
+            fs.rmSync(outputPath, { force: true });
+          }
+          if (isExplicit || candidate === 'local-ffmpeg') {
+            throw err;
+          }
+          console.warn(
+            `[avatar] channel=${candidate} failed in auto mode (${err instanceof Error ? err.message : String(err)}), falling back`,
+          );
+          continue;
+        }
+
+        const probe = await probeMedia(outputPath);
+        const now = new Date().toISOString();
+
+        db.prepare(
+          `INSERT INTO assets (
+            id, project_id, kind, name, mime_type, storage_key, sha256,
+            size_bytes, width, height, duration_ms, fps, status, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?)`,
+        ).run(
+          assetId,
+          req.projectId,
+          'avatar',
+          `口播片段_${req.startFrame}-${req.endFrame}.mp4`,
+          'video/mp4',
+          storageKey,
+          probe.sha256,
+          probe.sizeBytes,
+          probe.width ?? 1080,
+          probe.height ?? 1920,
+          probe.durationMs ?? durationMs,
+          probe.fps ?? 30,
+          now,
+        );
+
+        db.prepare(
+          `INSERT OR REPLACE INTO avatar_clip_cache (
+            cache_key, project_id, asset_id, provider, provider_job_id, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?)`,
+        ).run(cacheKey, req.projectId, assetId, provider, providerJobId, now);
+
+        return {
+          assetId,
+          cached: false,
+          provider,
+          providerJobId,
+          channelUsed: candidate,
+          durationMs: probe.durationMs ?? durationMs,
+        };
+      }
+
+      throw new AvatarProviderError(
+        500,
+        'avatar_channel_exhausted',
+        'All avatar generation channels failed',
+        'local-ffmpeg',
+      );
+    })();
+
+    inFlightAvatarClips.set(inFlightKey, workPromise);
+    try {
+      return await workPromise;
+    } finally {
+      if (inFlightAvatarClips.get(inFlightKey) === workPromise) {
+        inFlightAvatarClips.delete(inFlightKey);
+      }
+    }
+  } finally {
+    if (fs.existsSync(slicePath)) {
+      fs.rmSync(slicePath, { force: true });
+    }
+  }
+}
