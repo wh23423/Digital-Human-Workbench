@@ -1759,6 +1759,17 @@ html[data-desktop-shell='1'][data-window-maximized='0'] body::after {
   line-height: 1.35;
 }
 
+.segment-switch.cols-3 {
+  display: flex;
+  flex-wrap: wrap;
+  height: auto;
+  min-height: var(--ctrl-h);
+}
+
+.segment-switch.cols-3 button {
+  flex: 1 1 30%;
+}
+
 .segment-switch {
   display: grid;
   grid-template-columns: 1fr 1fr;

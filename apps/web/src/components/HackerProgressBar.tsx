@@ -93,23 +93,8 @@ export const HackerProgressBar: React.FC<HackerProgressBarProps> = ({
   // Smooth asymptotic progress interpolation while server is inside a long stage
   const displayProgress = useMemo(() => {
     if (state.status === 'completed') return 100;
-    if (state.status === 'failed') return Math.max(12, Math.min(99, state.progress));
-    const base = state.progress;
-    const ceiling =
-      state.stage === 'loading_model'
-        ? 40
-        : state.stage === 'synthesizing'
-          ? 87
-          : state.stage === 'probing'
-            ? 94
-            : state.stage === 'aligning'
-              ? 98
-              : 18;
-    if (base >= ceiling) return Math.min(99, base);
-    const sec = elapsedMs / 1000;
-    const ease = 1 - Math.exp(-sec / 7.5);
-    return Math.min(ceiling, base + (ceiling - base) * ease);
-  }, [elapsedMs, state.progress, state.stage, state.status]);
+    return Math.max(0, Math.min(99, state.progress));
+  }, [state.progress, state.status]);
 
   const filledSegments = Math.round((displayProgress / 100) * TOTAL_SEGMENTS);
   const stageBadge = STAGE_BADGES[state.stage] ?? state.stage.toUpperCase();
