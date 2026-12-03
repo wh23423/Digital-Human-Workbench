@@ -282,6 +282,22 @@ function parseRetryAfterHeader(headerVal: string | null): number | undefined {
 
 const HEYGEN_MAX_429_RETRIES = 2;
 
+function heygenPollStatusLabel(status: string): string {
+  if (status === 'pending' || status === 'waiting') return '排队中';
+  if (status === 'processing' || status === 'running') return '渲染中';
+  if (status === 'completed') return '已完成';
+  if (status === 'failed') return '失败';
+  if (!status) return '处理中';
+  return '处理中';
+}
+
+function chineseHeyGenQueryFailure(status: number): string {
+  if (status === 429) return '暂时无法查询 HeyGen 账号状态：请求过于频繁，请稍后再试。';
+  if (status === 402) return '暂时无法查询 HeyGen 账号状态：账户余额或积分不足。';
+  if (status >= 500) return '暂时无法查询 HeyGen 账号状态：HeyGen 服务暂时不可用。';
+  return '暂时无法查询 HeyGen 账号状态，请稍后重试。';
+}
+
 function compute429RetryWaitMs(
   retryAfterSec: number | undefined,
   attempt: number,
@@ -711,13 +727,18 @@ export async function getHeyGenStatus(override?: {
           : `http_${failed.status || 'error'}`);
     const retryNote =
       failed.error?.retryAfterSec !== undefined
-        ? `（请在 ${failed.error.retryAfterSec}s 后重试）`
+        ? `请在 ${failed.error.retryAfterSec} 秒后重试。`
         : '';
+    const upstreamText = failed.error?.message || failed.networkError || '';
+    if (upstreamText) {
+      console.warn(`[heygen] account query failed: ${upstreamText}`);
+    }
     return {
       status: 'query_failed',
       loggedIn: false,
       readyToGenerate: false,
-      message: `${failed.error?.message || failed.networkError || '查询 HeyGen 账号状态失败'}${retryNote}`,
+      message: `${chineseHeyGenQueryFailure(failed.status)}${retryNote}`,
+      technicalDetail: upstreamText || undefined,
       errorCode: errCode,
       requestId: failed.requestId || requestId,
       checkedAt,
@@ -917,7 +938,7 @@ export async function getHeyGenPreflight(params?: {
     unconfigured: '尚未配置 HeyGen API Key，无法使用直连通道生成视频。',
     invalid_or_expired: 'HeyGen API Key 无效或已过期，请更新配置后重试。',
     forbidden: 'HeyGen API Key 权限不足（403 Forbidden）。',
-    query_failed: `无法校验 HeyGen 账号余额与状态：${statusSummary.message}`,
+    query_failed: statusSummary.message,
     authenticated_read_only:
       '当前 HeyGen API Key 为 read_only 只读权限，无法提交视频生成任务。',
     insufficient_balance: '当前 HeyGen 账户余额或剩余积分为 0，无法生成视频。',
@@ -1149,6 +1170,7 @@ export async function generateHeyGenDirectAvatarClip(params: {
   motionPrompt?: string;
   existingImageAssetId?: string;
   onImageAssetIdResolved?: (assetId: string) => void;
+  onProgress?: (event: { stage: string; clipProgress: number; detail: string }) => void;
 }): Promise<{ provider: string; providerJobId: string }> {
   const eff = getEffectiveHeyGenConfig();
   if (!eff.apiKey) {
@@ -1221,6 +1243,7 @@ async function runHeyGenDirectAvatarClip(
     motionPrompt?: string;
     existingImageAssetId?: string;
     onImageAssetIdResolved?: (assetId: string) => void;
+    onProgress?: (event: { stage: string; clipProgress: number; detail: string }) => void;
   },
   eff: EffectiveHeyGenConfig,
 ): Promise<{ provider: string; providerJobId: string }> {
@@ -1253,6 +1276,11 @@ async function runHeyGenDirectAvatarClip(
     let usedExistingImageAssetId = Boolean(params.existingImageAssetId?.trim());
     let imageAssetId = params.existingImageAssetId?.trim() || '';
     if (!imageAssetId) {
+      params.onProgress?.({
+        stage: 'upload_portrait',
+        clipProgress: 22,
+        detail: '正在上传形象到 HeyGen',
+      });
       imageAssetId = await uploadHeyGenV3Asset({
         baseUrl: eff.baseUrl,
         apiKey: eff.apiKey,
@@ -1263,6 +1291,11 @@ async function runHeyGenDirectAvatarClip(
       params.onImageAssetIdResolved?.(imageAssetId);
     }
 
+    params.onProgress?.({
+      stage: 'upload_audio',
+      clipProgress: 36,
+      detail: '正在上传口播音频到 HeyGen',
+    });
     const audioAssetId = await uploadHeyGenV3Asset({
       baseUrl: eff.baseUrl,
       apiKey: eff.apiKey,
@@ -1286,6 +1319,11 @@ async function runHeyGenDirectAvatarClip(
       return body;
     };
 
+    params.onProgress?.({
+      stage: 'submitting',
+      clipProgress: 48,
+      detail: '正在向 HeyGen 提交生成任务',
+    });
     let submitResp!: Response;
     for (let attempt = 0; attempt <= HEYGEN_MAX_429_RETRIES; attempt += 1) {
       try {
@@ -1392,7 +1430,9 @@ async function runHeyGenDirectAvatarClip(
 
   const deadline = Date.now() + config.heygenTimeoutMs;
   const pollInterval = Math.max(5, config.heygenPollIntervalMs);
+  const pollStarted = Date.now();
   let rateLimitRetries = 0;
+  let pollCount = 0;
 
   while (true) {
     let pollResp: Response;
@@ -1498,8 +1538,21 @@ async function runHeyGenDirectAvatarClip(
     const data = pollJson.data ?? pollJson;
     const status = String(data.status || '').toLowerCase();
     const requestId = pollResp.headers.get('x-heygen-request-id') || undefined;
+    pollCount += 1;
+    const waitedSec = ((Date.now() - pollStarted) / 1000).toFixed(1);
+    const statusLabel = heygenPollStatusLabel(status);
+    params.onProgress?.({
+      stage: 'polling',
+      clipProgress: Math.min(78, 55 + pollCount * 4),
+      detail: `HeyGen 任务${statusLabel}，已等待 ${waitedSec} 秒`,
+    });
 
     if (status === 'completed') {
+      params.onProgress?.({
+        stage: 'downloading',
+        clipProgress: 86,
+        detail: '正在下载 HeyGen 成片',
+      });
       const videoUrl = data.video_url;
       if (!videoUrl) {
         db.prepare(

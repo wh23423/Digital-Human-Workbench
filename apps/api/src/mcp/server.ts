@@ -1143,9 +1143,9 @@ function extractScriptFromPrompt(prompt: string): string {
     return colonMatch[1].trim();
   }
   if (prompt.includes('停顿')) {
-    return '欢迎使用数字人工作台，[停顿0.8s]现在由智能助手协同语音合成与本地渲染完成制作。';
+    return '欢迎使用数字人工作台。[停顿0.8s]现在开始。';
   }
-  return '欢迎使用数字人工作台，现在由智能助手完成语音合成与剪辑编排。';
+  return '欢迎使用数字人工作台。';
 }
 
 function extractStyleInstruction(prompt: string): string {

@@ -686,6 +686,45 @@ test('V-002: reusing an avatar copies the file, and deleting the source keeps th
   assert.equal(fs.existsSync(sharedPath), false);
 });
 
+test('V-107 / F-03: upload type must match the file, and a mismatched file is not marked ready', async () => {
+  const declared = await apiJson('/api/video-projects/proj_default/assets', {
+    method: 'POST',
+    body: JSON.stringify({
+      kind: 'audio',
+      name: 'portrait.png',
+      mimeType: 'image/png',
+    }),
+  });
+  assert.equal(declared.status, 400);
+  assert.equal(declared.data.code, 'ASSET_KIND_MISMATCH');
+  assert.match(declared.data.error, /图片|类型/);
+  assert.doesNotMatch(declared.data.error, /unsupported mimeType/);
+
+  const created = await apiJson('/api/video-projects/proj_default/assets', {
+    method: 'POST',
+    body: JSON.stringify({
+      kind: 'audio',
+      name: 'hidden.png',
+      mimeType: 'application/octet-stream',
+    }),
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.data));
+  const png = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+  fs.writeFileSync(path.join(config.storageDir, created.data.storageKey), png);
+  const completed = await apiJson(
+    `/api/video-projects/proj_default/assets/${created.data.assetId}/complete`,
+    { method: 'POST' },
+  );
+  assert.equal(completed.status, 400, JSON.stringify(completed.data));
+  assert.equal(completed.data.code, 'ASSET_KIND_MISMATCH');
+  const row = db.prepare('SELECT status, kind FROM assets WHERE id = ?').get(created.data.assetId);
+  assert.equal(row.status, 'failed');
+  assert.notEqual(row.status, 'ready');
+});
+
 test('source contracts for portable worker, progress, onboarding, scripts and ffmpeg pin', () => {
   const pack = fs.readFileSync(path.join(repoRoot, 'scripts/pack-portable.mjs'), 'utf8');
   assert.match(pack, /apps\/render-worker/);

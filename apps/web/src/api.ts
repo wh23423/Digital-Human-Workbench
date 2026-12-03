@@ -1,3 +1,4 @@
+import { hasLatinWords, userFacingProviderMessage } from '@dh/shared';
 import type {
   AssetKind,
   AssetRecord,
@@ -185,7 +186,7 @@ export interface NarrationProgress {
   progress: number;
   detail: string;
   logs: string[];
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'degraded';
   startedAt: number;
   updatedAt: number;
 }
@@ -203,9 +204,19 @@ export interface AvatarClipsProgress {
   billedSeconds: number;
   channel?: string;
   logs: string[];
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'degraded';
   startedAt: number;
   updatedAt: number;
+}
+
+export class AssetUploadError extends Error {
+  readonly assetId: string;
+
+  constructor(message: string, assetId: string) {
+    super(message);
+    this.name = 'AssetUploadError';
+    this.assetId = assetId;
+  }
 }
 
 export interface CreateNarrationPayload {
@@ -245,6 +256,7 @@ export class ApiError extends Error {
   readonly requestId?: string;
   readonly channel?: string;
   readonly details?: unknown;
+  readonly rawMessage?: string;
 
   constructor(
     message: string,
@@ -254,6 +266,7 @@ export class ApiError extends Error {
       requestId?: string;
       channel?: string;
       details?: unknown;
+      rawMessage?: string;
     },
   ) {
     super(message);
@@ -263,6 +276,7 @@ export class ApiError extends Error {
     this.requestId = opts.requestId;
     this.channel = opts.channel;
     this.details = opts.details;
+    this.rawMessage = opts.rawMessage;
   }
 }
 
@@ -325,18 +339,19 @@ function localizeApiMessage(message: string, status?: number, errorCode?: string
   if (code === 'heygen_preflight_blocked') {
     return message;
   }
+  if (code === 'missing_api_key') {
+    return '尚未配置云端 API Key，请先在右上角对应配置抽屉中填写并保存。';
+  }
   if (
     code === 'insufficient_credit' ||
-    code === 'missing_api_key' ||
+    code === 'audio_processing_error' ||
+    code === 'rate_limit_exceeded' ||
+    code === 'rate_limited' ||
     status === 402 ||
-    /insufficient_credit|requires \d+ credits|insufficient credits/i.test(message)
+    status === 429 ||
+    /insufficient_credit|requires \d+ credits|insufficient credits|audio_processing_error/i.test(message)
   ) {
-    if (code === 'missing_api_key') {
-      return '尚未配置云端 API Key，请先在右上角对应配置抽屉中填写并保存。';
-    }
-    return /请前往|积分不足|余额不足/.test(message)
-      ? message
-      : '云端账户余额或积分不足，请先前往服务商控制台充值，或切换其他通道后重试。';
+    return userFacingProviderMessage({ status, code, message }).message;
   }
   if (code === 'heygen_asset_upload_network_error' || /heygen_asset_upload_network_error/i.test(message)) {
     return '上传形象到 HeyGen 时网络失败，请检查网络后重试。本次不会重复扣费。';
@@ -347,9 +362,6 @@ function localizeApiMessage(message: string, status?: number, errorCode?: string
     (status === 401 && /unauthorized|authentication required|invalid api key/i.test(message))
   ) {
     return '云端 API Key 无效或已过期，请点击右上角对应配置抽屉更新并重新校验密钥。';
-  }
-  if (code === 'rate_limit_exceeded' || status === 429) {
-    return '请求过于频繁触发上游限流（429），请稍候几秒后再重试。';
   }
   if (code === 'unconfigured') {
     return message || '尚未配置云端 API Key，请先在右上角对应配置抽屉中填写并保存。';
@@ -385,23 +397,39 @@ function localizeApiMessage(message: string, status?: number, errorCode?: string
   if (/Timeline validation failed after avatar generation/i.test(message)) {
     return '生成的数字人片段与当前时间轴时长不匹配，请查看详细原因后重新生成。';
   }
-  if (message && !/[\u4e00-\u9fff]/.test(message)) {
-    return `操作没有成功，请稍后重试。${code ? `错误码：${code}` : status ? `状态：${status}` : ''}`.trim();
+  if (message && /[\u4e00-\u9fff]/.test(message) && !hasLatinWords(message)) {
+    return message;
   }
-  return message;
+  if (message && /[\u4e00-\u9fff]/.test(message)) {
+    const cleaned = userFacingProviderMessage({ status, code, message }).message;
+    if (!hasLatinWords(cleaned)) return cleaned;
+  }
+  return userFacingProviderMessage({ status, code, message }).message;
+}
+
+export function technicalApiDetail(err: unknown): string | undefined {
+  if (!(err instanceof ApiError)) return undefined;
+  const lines: string[] = [];
+  if (err.rawMessage && err.rawMessage !== err.message) lines.push(err.rawMessage);
+  if (err.errorCode) lines.push(`错误码：${err.errorCode}`);
+  if (err.requestId) lines.push(`请求编号：${err.requestId}`);
+  if (typeof err.status === 'number' && err.status > 0) lines.push(`HTTP ${err.status}`);
+  return lines.length > 0 ? lines.join('\n') : undefined;
 }
 
 export function formatApiError(err: unknown): string {
   if (err instanceof ApiError) {
     const baseMsg = localizeApiMessage(err.message, err.status, err.errorCode);
     const detailText = summarizeApiDetails(err.details);
-    const parts = [baseMsg];
-    if (detailText && !baseMsg.includes(detailText)) {
-      parts.push(`详情：${detailText}`);
+    if (
+      detailText &&
+      !baseMsg.includes(detailText) &&
+      /[\u4e00-\u9fff]/.test(detailText) &&
+      !hasLatinWords(detailText)
+    ) {
+      return `${baseMsg} ${detailText}`;
     }
-    if (err.errorCode) parts.push(`[${err.errorCode}]`);
-    if (err.requestId) parts.push(`(requestId: ${err.requestId})`);
-    return parts.join(' ');
+    return baseMsg;
   }
   const raw = err instanceof Error ? err.message : String(err);
   return localizeApiMessage(raw);
@@ -455,6 +483,7 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
       requestId: typeof data?.requestId === 'string' ? data.requestId : undefined,
       channel: typeof data?.channel === 'string' ? data.channel : undefined,
       details: data?.details,
+      rawMessage: typeof data?.rawError === 'string' ? data.rawError : undefined,
     });
   }
   if (data === null) {
@@ -729,7 +758,12 @@ export async function uploadAssetFile(
     }),
   });
 
-  await putUploadWithRetry(projectId, initRes.assetId, initRes.uploadUrl, file);
+  try {
+    await putUploadWithRetry(projectId, initRes.assetId, initRes.uploadUrl, file);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : '上传失败，请重试';
+    throw new AssetUploadError(message, initRes.assetId);
+  }
 
   const done = await jsonFetch<{ asset: AssetWithPreview }>(
     `/api/video-projects/${projectId}/assets/${initRes.assetId}/complete`,

@@ -66,7 +66,7 @@ const CLOUD_VOCAL_EVENTS_ZH = [
   { label: '轻笑', value: '[轻笑]', title: '中文轻笑标签 [轻笑]' },
   { label: '叹气', value: '[叹气]', title: '中文叹气标签 [叹气]' },
   { label: '咳嗽', value: '[咳嗽]', title: '中文咳嗽标签 [咳嗽]' },
-  { label: '清嗓子', value: '[清嗓子]', title: '中文清嗓子标签' },
+  { label: '清嗓', value: '[清嗓]', title: '中文清嗓标签' },
 ];
 
 const CLOUD_VOCAL_EVENTS_EN = [
@@ -814,7 +814,7 @@ export const BreezeCloudStudio: React.FC<BreezeCloudStudioProps> = ({
 
           <div className="heygen-form-grid">
             <label className="param-cell heygen-form-span2">
-              <span>音色描述 (voice_description，3–500 字符)</span>
+              <span>音色描述（3–500 字）</span>
               <input
                 type="text"
                 className="glass-input"
@@ -1108,7 +1108,7 @@ export const BreezeCloudStudio: React.FC<BreezeCloudStudioProps> = ({
           data-testid="breeze-cloud-script-textarea"
           value={narrationText}
           onChange={(e) => onChangeNarrationText(e.target.value)}
-          placeholder="输入口播文案（单次超 1000 字符会自动按标点分片无缝拼接；中文标签 [笑]/[叹气]/[清嗓子]，英文 (laughs)/(sighs)）"
+          placeholder="输入口播文案（单次超 1000 字会自动按标点分片拼接；中文标签 [笑]、[叹气]、[清嗓]，英文 (laughs)、(sighs)）"
         />
       </div>
 

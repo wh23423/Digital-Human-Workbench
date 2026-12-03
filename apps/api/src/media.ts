@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { classifyProbedMedia, type MediaFamily } from '@dh/shared';
 import { config } from './config.js';
 
 const execFileAsync = promisify(execFile);
@@ -70,6 +71,7 @@ export interface MediaProbeResult {
   audioCodec: string | null;
   sizeBytes: number;
   sha256: string;
+  mediaFamily: MediaFamily;
 }
 
 export function computeFileSha256(filePath: string): Promise<string> {
@@ -162,6 +164,11 @@ export async function probeMedia(filePath: string): Promise<MediaProbeResult> {
     audioCodec: audioStream?.codec_name ?? null,
     sizeBytes: stat.size,
     sha256,
+    mediaFamily: classifyProbedMedia({
+      isStaticImage,
+      hasVideo: Boolean(videoStream) && !isStaticImage,
+      hasAudio: Boolean(audioStream),
+    }),
   };
 }
 

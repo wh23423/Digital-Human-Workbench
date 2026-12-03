@@ -15,6 +15,14 @@ import {
   type JobRecord,
   type Timeline,
   type TimelineCaption,
+  assetKindMatchesMedia,
+  canonicalMimeForFamily,
+  declaredMimeMatchesKind,
+  describeAvatarOutcome,
+  kindMismatchMessage,
+  mapClipProgressToOverall,
+  tickProgressWithinStage,
+  userFacingProviderMessage,
   validateTimelineWithAssets,
 } from '@dh/shared';
 import { config } from '../config.js';
@@ -40,6 +48,7 @@ import {
 } from '../providers/avatar.js';
 import {
   getEffectiveHeyGenConfig,
+  hasEffectiveHeyGenKey,
   HEYGEN_USAGE_SPEC,
   HeyGenApiError,
 } from '../providers/heygen.js';
@@ -462,7 +471,7 @@ interface AvatarClipsProgressState {
   billedSeconds: number;
   channel?: string;
   logs: string[];
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'degraded';
   startedAt: number;
   updatedAt: number;
 }
@@ -475,7 +484,7 @@ function updateAvatarClipsProgress(
     stage: string;
     progress: number;
     detail: string;
-    status?: 'running' | 'completed' | 'failed';
+    status?: 'running' | 'completed' | 'failed' | 'degraded';
   },
 ): void {
   if (!requestId) return;
@@ -487,7 +496,7 @@ function updateAvatarClipsProgress(
     logs.push(patch.detail);
     if (logs.length > 20) logs.shift();
   }
-  const nextStatus = patch.status ?? 'running';
+  const nextStatus = patch.status ?? prev?.status ?? 'running';
   avatarClipsProgressMap.set(requestId, {
     requestId,
     stage: patch.stage,
@@ -757,6 +766,13 @@ workbenchRouter.post('/video-projects/:projectId/assets', (req, res) => {
   const kind = parsedAsset.data.kind as AssetKind;
   const name = parsedAsset.data.name;
   const mimeType = parsedAsset.data.mimeType;
+  if (!declaredMimeMatchesKind(kind, mimeType)) {
+    res.status(400).json({
+      code: 'ASSET_KIND_MISMATCH',
+      error: `所选上传类型与文件类型不一致（${mimeType}）。请把类型改成和文件相符后再上传。`,
+    });
+    return;
+  }
   const rawExt = path.extname(name).toLowerCase();
   const ext = ALLOWED_ASSET_EXTS.has(rawExt) ? rawExt : '.bin';
   const assetId = `ast_${crypto.randomUUID().slice(0, 12)}`;
@@ -937,12 +953,36 @@ workbenchRouter.post('/video-projects/:projectId/assets/:assetId/complete', asyn
 
   try {
     const probe = await probeMedia(absPath);
+    const detectedMime = canonicalMimeForFamily(probe.mediaFamily, asset.mimeType);
+    if (!assetKindMatchesMedia(asset.kind, probe.mediaFamily)) {
+      db.prepare(
+        `UPDATE assets SET
+          mime_type = ?, sha256 = ?, size_bytes = ?, width = ?, height = ?,
+          duration_ms = ?, fps = ?, status = 'failed'
+         WHERE id = ?`,
+      ).run(
+        detectedMime,
+        probe.sha256,
+        probe.sizeBytes,
+        probe.width,
+        probe.height,
+        probe.durationMs,
+        probe.fps,
+        assetId,
+      );
+      res.status(400).json({
+        code: 'ASSET_KIND_MISMATCH',
+        error: kindMismatchMessage(asset.kind, probe.mediaFamily),
+      });
+      return;
+    }
     db.prepare(
       `UPDATE assets SET
-        sha256 = ?, size_bytes = ?, width = ?, height = ?,
+        mime_type = ?, sha256 = ?, size_bytes = ?, width = ?, height = ?,
         duration_ms = ?, fps = ?, status = 'ready'
        WHERE id = ?`,
     ).run(
+      detectedMime,
       probe.sha256,
       probe.sizeBytes,
       probe.width,
@@ -1663,6 +1703,7 @@ const avatarClipsRequestSchema = z.object({
     .optional(),
   model: z.enum(['heygen-avatar-6-turbo', 'heygen-avatar-6']).optional(),
   resolution: z.enum(['1080p', '2k']).optional(),
+  allowLocalFallback: z.boolean().optional(),
 });
 
 workbenchRouter.post(
@@ -1741,14 +1782,29 @@ workbenchRouter.post(
     );
     const progressReqId = parsedBody.data.requestId;
 
-    // F-18: Enforce local HeyGen preflight blockers (duration range + API key) without extra upstream calls on cache hits
-    if (parsedBody.data.channel === 'heygen-direct') {
+    // V-102 / F-18: block HeyGen preflight failures before any upstream submit, including auto when a key is configured.
+    const requestedChannel = parsedBody.data.channel || 'auto';
+    const heygenWouldRun =
+      requestedChannel === 'heygen-direct' ||
+      (requestedChannel === 'auto' && hasEffectiveHeyGenKey());
+    if (heygenWouldRun) {
       const localBlockers: string[] = [];
       const eff = getEffectiveHeyGenConfig();
-      if (!eff.apiKey) {
+      if (requestedChannel === 'heygen-direct' && !eff.apiKey) {
         localBlockers.push('尚未配置 HeyGen API Key，无法使用直连通道生成视频。');
       }
       const { min: minSec, max: maxSec } = HEYGEN_USAGE_SPEC.clipDurationRangeSec;
+      const narrationDurSec = (narrationAsset.durationMs ?? 0) / 1000;
+      if (
+        avatarClipEntries.length <= 1 &&
+        (!Number.isFinite(narrationDurSec) ||
+          narrationDurSec < minSec ||
+          narrationDurSec > maxSec)
+      ) {
+        localBlockers.push(
+          `单段口播音频时长须在 ${minSec}–${maxSec} 秒之间（当前 ${Number.isFinite(narrationDurSec) ? narrationDurSec.toFixed(2) : String(narrationDurSec)}s）。`,
+        );
+      }
       avatarClipEntries.forEach(({ clip }, idx) => {
         const durSec = Math.max(0, (clip.endFrame - clip.startFrame) / fps);
         if (!Number.isFinite(durSec) || durSec < minSec || durSec > maxSec) {
@@ -1808,6 +1864,10 @@ workbenchRouter.post(
       parsedBody.data.channel && parsedBody.data.channel !== 'auto'
         ? parsedBody.data.channel
         : undefined;
+    let degraded = false;
+    let degradedFrom: string | null = null;
+    let degradedReason: string | null = null;
+    const generationStartedAt = Date.now();
 
     try {
       for (let seq = 0; seq < avatarClipEntries.length; seq++) {
@@ -1829,42 +1889,86 @@ workbenchRouter.post(
             detail: `第 ${seq + 1} 段缺少可用形象图素材`,
             status: 'failed',
           });
-          res
-            .status(400)
-            .json({ error: `No portrait asset for avatar clip ${i}` });
+          res.status(400).json({ error: `第 ${seq + 1} 段缺少可用形象图素材` });
           return;
         }
 
-        const startPct = 10 + Math.round((seq / Math.max(1, avatarClipEntries.length)) * 80);
+        const clipCount = Math.max(1, avatarClipEntries.length);
+        let stageName = 'generating';
+        let stageDetail = `正在生成第 ${seq + 1}/${avatarClipEntries.length} 段口播（${clipDurSec.toFixed(2)} 秒，形象：${portraitToUse.name}）`;
+        let liveProgress = mapClipProgressToOverall(seq, clipCount, 8);
+        let stageCeiling = mapClipProgressToOverall(seq, clipCount, 20);
+        const elapsedNote = () =>
+          `已耗时 ${((Date.now() - generationStartedAt) / 1000).toFixed(1)} 秒`;
         updateAvatarClipsProgress(progressReqId, {
-          stage: 'generating',
-          progress: startPct,
-          detail: `正在生成第 ${seq + 1}/${avatarClipEntries.length} 段口播（${clipDurSec.toFixed(2)}s，形象：${portraitToUse.name}），等待云端/本机返回...`,
+          stage: stageName,
+          progress: liveProgress,
+          detail: `${stageDetail}，${elapsedNote()}`,
           completedClips: seq,
           currentClipIndex: seq + 1,
           currentClipDurationSec: clipDurSec,
         });
+        const progressTimer = setInterval(() => {
+          liveProgress = tickProgressWithinStage(liveProgress, stageCeiling);
+          updateAvatarClipsProgress(progressReqId, {
+            stage: stageName,
+            progress: liveProgress,
+            detail: `${stageDetail}，${elapsedNote()}`,
+            completedClips: seq,
+            currentClipIndex: seq + 1,
+            currentClipDurationSec: clipDurSec,
+          });
+        }, 700);
 
         const matchedProfile = findAvatarProfileByPrimaryAsset(projectId, portraitToUse.id);
-        const resClip = await getOrCreateAvatarClip({
-          projectId,
-          portraitAsset: portraitToUse,
-          narrationAsset,
-          startFrame: clip.startFrame,
-          endFrame: clip.endFrame,
-          fps: timeline.canvas.fps,
-          channel: parsedBody.data.channel,
-          model: parsedBody.data.model ?? defaultProfile?.defaultModel,
-          resolution: parsedBody.data.resolution ?? defaultProfile?.defaultResolution,
-          performancePrompt:
-            parsedBody.data.performancePrompt ?? (defaultProfile?.motionPrompt || undefined),
-          heygenAssetId: matchedProfile?.heygenAssetId ?? null,
-          onHeyGenAssetIdResolved: matchedProfile
-            ? (resolvedId) => updateAvatarProfileHeyGenAssetId(matchedProfile.id, resolvedId)
-            : undefined,
-        });
+        let resClip: Awaited<ReturnType<typeof getOrCreateAvatarClip>>;
+        try {
+          resClip = await getOrCreateAvatarClip({
+            projectId,
+            portraitAsset: portraitToUse,
+            narrationAsset,
+            startFrame: clip.startFrame,
+            endFrame: clip.endFrame,
+            fps: timeline.canvas.fps,
+            channel: parsedBody.data.channel,
+            model: parsedBody.data.model ?? defaultProfile?.defaultModel,
+            resolution: parsedBody.data.resolution ?? defaultProfile?.defaultResolution,
+            performancePrompt:
+              parsedBody.data.performancePrompt ?? (defaultProfile?.motionPrompt || undefined),
+            heygenAssetId: matchedProfile?.heygenAssetId ?? null,
+            allowLocalFallback: parsedBody.data.allowLocalFallback,
+            onHeyGenAssetIdResolved: matchedProfile
+              ? (resolvedId) => updateAvatarProfileHeyGenAssetId(matchedProfile.id, resolvedId)
+              : undefined,
+            onProgress: (event) => {
+              stageName = event.stage;
+              stageDetail = `第 ${seq + 1}/${avatarClipEntries.length} 段：${event.detail}`;
+              const mapped = mapClipProgressToOverall(seq, clipCount, event.clipProgress);
+              liveProgress = Math.max(liveProgress, mapped);
+              stageCeiling = Math.min(
+                96,
+                mapClipProgressToOverall(seq, clipCount, Math.min(100, event.clipProgress + 12)),
+              );
+              updateAvatarClipsProgress(progressReqId, {
+                stage: stageName,
+                progress: liveProgress,
+                detail: `${stageDetail}，${elapsedNote()}`,
+                completedClips: seq,
+                currentClipIndex: seq + 1,
+                currentClipDurationSec: clipDurSec,
+              });
+            },
+          });
+        } finally {
+          clearInterval(progressTimer);
+        }
 
         channelUsed = resClip.channelUsed;
+        if (resClip.degraded) {
+          degraded = true;
+          degradedFrom = resClip.degradedFrom ?? degradedFrom;
+          degradedReason = resClip.degradedReason ?? degradedReason;
+        }
         clip.assetId = resClip.assetId;
         clip.sourceStartFrame = 0;
         clip.muted = true;
@@ -1874,6 +1978,9 @@ workbenchRouter.post(
           cached: resClip.cached,
           provider: resClip.provider,
           providerJobId: resClip.providerJobId ?? null,
+          degraded: resClip.degraded,
+          degradedFrom: resClip.degradedFrom ?? null,
+          degradedReason: resClip.degradedReason ?? null,
         });
 
         const donePct =
@@ -1925,13 +2032,19 @@ workbenchRouter.post(
         >,
       );
 
+      const outcome = describeAvatarOutcome({
+        degraded,
+        degradedReason,
+        channelUsed,
+        clipsGenerated: generatedClips.length,
+      });
       updateAvatarClipsProgress(progressReqId, {
-        stage: 'completed',
+        stage: degraded ? 'degraded' : 'completed',
         progress: 100,
-        detail: `全部 ${generatedClips.length} 段数字人口播已生成并写入草稿 Revision #${newRevision}`,
+        detail: outcome.detail,
         completedClips: generatedClips.length,
         channel: channelUsed,
-        status: 'completed',
+        status: degraded ? 'degraded' : 'completed',
       });
 
       res.json({
@@ -1939,21 +2052,37 @@ workbenchRouter.post(
         jobId,
         clipsGenerated: generatedClips.length,
         channelUsed,
+        degraded,
+        degradedFrom,
+        degradedReason,
         draft,
         timeline: validation.timeline,
         assetUrls: resolveTimelineAssetUrls(validation.timeline, assetsById),
         generatedClips,
       });
     } catch (err) {
-      let friendlyMsg = err instanceof Error ? err.message : String(err);
-      if (err instanceof HeyGenApiError) {
-        if (err.code === 'insufficient_credit' || err.statusCode === 402) {
-          friendlyMsg = `HeyGen 账户余额或积分不足，请前往 HeyGen 控制台充值后再重试。（${err.message}）`;
-        } else if (err.code === 'unauthorized' || err.statusCode === 401) {
-          friendlyMsg = `HeyGen API Key 无效或已过期，请在右上角 HeyGen 配置抽屉中更新密钥。（${err.message}）`;
-        } else if (err.statusCode === 429) {
-          friendlyMsg = `HeyGen 请求触发限流（429），请稍后再试。（${err.message}）`;
-        }
+      const providerError =
+        err instanceof HeyGenApiError
+          ? userFacingProviderMessage({
+              status: err.statusCode,
+              code: err.code,
+              message: err.message,
+            })
+          : err instanceof AvatarProviderError
+            ? userFacingProviderMessage({
+                status: err.statusCode,
+                code: err.code,
+                message: err.message,
+              })
+            : userFacingProviderMessage({
+                message: err instanceof Error ? err.message : String(err),
+              });
+      const friendlyMsg =
+        err instanceof AvatarProviderError && err.code === 'HEYGEN_PREFLIGHT_BLOCKED'
+          ? err.message
+          : providerError.message;
+      if (providerError.technical) {
+        console.warn(`[avatar] upstream detail: ${providerError.technical}`);
       }
       updateAvatarClipsProgress(progressReqId, {
         stage: 'failed',
@@ -1973,15 +2102,16 @@ workbenchRouter.post(
       }
       if (err instanceof AvatarProviderError) {
         res.status(err.statusCode).json({
-          error: err.message,
+          error: friendlyMsg,
+          rawError: err.message,
           errorCode: err.code,
           channel: err.channel,
         });
         return;
       }
-      const msg = err instanceof Error ? err.message : String(err);
       res.status(500).json({
-        error: msg,
+        error: friendlyMsg,
+        rawError: err instanceof Error ? err.message : String(err),
         ...(parsedBody.data.channel ? { channel: parsedBody.data.channel } : {}),
       });
     }

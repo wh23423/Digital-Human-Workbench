@@ -7,6 +7,7 @@ import type {
   HeyGenAvatarModel,
   HeyGenResolution,
 } from '@dh/shared';
+import { describeAvatarFallback } from '@dh/shared';
 import { config } from '../config.js';
 import { db } from '../db.js';
 import {
@@ -44,6 +45,12 @@ export class AvatarProviderError extends Error {
   }
 }
 
+export interface AvatarStageEvent {
+  stage: string;
+  clipProgress: number;
+  detail: string;
+}
+
 export interface AvatarClipRequest {
   projectId: string;
   portraitAsset: AssetRecord;
@@ -56,7 +63,9 @@ export interface AvatarClipRequest {
   resolution?: HeyGenResolution | string;
   performancePrompt?: string;
   heygenAssetId?: string | null;
+  allowLocalFallback?: boolean;
   onHeyGenAssetIdResolved?: (assetId: string) => void;
+  onProgress?: (event: AvatarStageEvent) => void;
 }
 
 export interface AvatarClipResult {
@@ -66,6 +75,9 @@ export interface AvatarClipResult {
   providerJobId?: string | null;
   channelUsed: ResolvedAvatarChannel;
   durationMs: number;
+  degraded?: boolean;
+  degradedFrom?: ResolvedAvatarChannel | null;
+  degradedReason?: string | null;
 }
 
 async function tryFalHeyGenAvatar(params: {
@@ -297,6 +309,22 @@ function findCachedClip(cacheKey: string):
     | undefined;
 }
 
+function providerFailureInput(err: unknown): {
+  status?: number;
+  code?: string;
+  message?: string;
+} {
+  if (err && typeof err === 'object') {
+    const rec = err as { statusCode?: unknown; code?: unknown; message?: unknown };
+    return {
+      status: typeof rec.statusCode === 'number' ? rec.statusCode : undefined,
+      code: typeof rec.code === 'string' ? rec.code : undefined,
+      message: typeof rec.message === 'string' ? rec.message : undefined,
+    };
+  }
+  return { message: String(err) };
+}
+
 const inFlightAvatarClips = new Map<string, Promise<AvatarClipResult>>();
 
 export async function getOrCreateAvatarClip(
@@ -408,6 +436,8 @@ export async function getOrCreateAvatarClip(
     }
 
     const workPromise = (async (): Promise<AvatarClipResult> => {
+      let degradedFrom: ResolvedAvatarChannel | undefined;
+      let degradedReason: string | undefined;
       for (const candidate of candidates) {
         const cacheKey = makeCacheKey(candidate);
 
@@ -420,6 +450,9 @@ export async function getOrCreateAvatarClip(
             providerJobId: cachedRow.provider_job_id ?? null,
             channelUsed: candidate,
             durationMs: cachedRow.duration_ms ?? durationMs,
+            degraded: Boolean(degradedFrom),
+            degradedFrom: degradedFrom ?? null,
+            degradedReason: degradedReason ?? null,
           };
         }
 
@@ -438,14 +471,11 @@ export async function getOrCreateAvatarClip(
               model: heygenModel,
               resolution: heygenResolution,
             });
-            const balanceBlocker = preflight.blockers.find((item) =>
-              /余额|积分|额度|费用/.test(item),
-            );
-            if (balanceBlocker) {
+            if (preflight.blockers.length > 0) {
               throw new AvatarProviderError(
                 422,
                 'HEYGEN_PREFLIGHT_BLOCKED',
-                balanceBlocker,
+                preflight.blockers[0],
                 'heygen-direct',
               );
             }
@@ -462,6 +492,7 @@ export async function getOrCreateAvatarClip(
               motionPrompt: req.performancePrompt,
               existingImageAssetId: req.heygenAssetId ?? undefined,
               onImageAssetIdResolved: req.onHeyGenAssetIdResolved,
+              onProgress: req.onProgress,
             });
             provider = directRes.provider;
             providerJobId = directRes.providerJobId;
@@ -492,6 +523,11 @@ export async function getOrCreateAvatarClip(
             providerJobId = falRes.providerJobId ?? null;
             await normalizeAvatarVideo(outputPath, req.fps || 30);
           } else {
+            req.onProgress?.({
+              stage: 'local_render',
+              clipProgress: 45,
+              detail: '正在用本机生成静帧口播',
+            });
             await generateLocalAvatarClip({
               portraitPath,
               isVideoPortrait: req.portraitAsset.mimeType.startsWith('video/'),
@@ -504,11 +540,21 @@ export async function getOrCreateAvatarClip(
           if (fs.existsSync(outputPath)) {
             fs.rmSync(outputPath, { force: true });
           }
-          if (isExplicit || candidate === 'local-ffmpeg') {
+          const blocked =
+            err instanceof AvatarProviderError && err.code === 'HEYGEN_PREFLIGHT_BLOCKED';
+          if (
+            blocked ||
+            isExplicit ||
+            candidate === 'local-ffmpeg' ||
+            req.allowLocalFallback === false
+          ) {
             throw err;
           }
+          const failure = providerFailureInput(err);
+          degradedFrom = candidate;
+          degradedReason = describeAvatarFallback(failure);
           console.warn(
-            `[avatar] channel=${candidate} failed in auto mode (${err instanceof Error ? err.message : String(err)}), falling back`,
+            `[avatar] channel=${candidate} failed in auto mode (${failure.message || err}), falling back. ${degradedReason}`,
           );
           continue;
         }
@@ -568,6 +614,9 @@ export async function getOrCreateAvatarClip(
           providerJobId,
           channelUsed: candidate,
           durationMs: probe.durationMs ?? durationMs,
+          degraded: Boolean(degradedFrom),
+          degradedFrom: degradedFrom ?? null,
+          degradedReason: degradedReason ?? null,
         };
       }
 

@@ -200,6 +200,8 @@ export interface HeyGenStatusResponse {
   message: string;
   errorCode?: string;
   requestId?: string;
+  /** Upstream text for logs or an expandable detail. Not shown as the primary message. */
+  technicalDetail?: string;
   checkedAt: string;
   config: HeyGenConfigView;
   account?: HeyGenAccountSummary;
@@ -252,6 +254,8 @@ export interface AvatarClipGenerationRequest {
   channel?: AvatarChannel;
   model?: HeyGenAvatarModel;
   resolution?: HeyGenResolution;
+  /** When false, auto mode returns the upstream error instead of a local still. Defaults to true. */
+  allowLocalFallback?: boolean;
 }
 
 export interface GeneratedAvatarClipInfo {
@@ -260,6 +264,9 @@ export interface GeneratedAvatarClipInfo {
   cached: boolean;
   provider: string;
   providerJobId?: string | null;
+  degraded?: boolean;
+  degradedFrom?: string | null;
+  degradedReason?: string | null;
 }
 
 export interface AvatarClipGenerationResponse {
@@ -267,6 +274,9 @@ export interface AvatarClipGenerationResponse {
   jobId: string;
   clipsGenerated: number;
   channelUsed?: string;
+  degraded?: boolean;
+  degradedFrom?: string | null;
+  degradedReason?: string | null;
   draft: DraftRecord;
   timeline: import('./timeline.js').Timeline;
   assetUrls: Record<string, { url: string; mimeType: string; kind: string }>;
