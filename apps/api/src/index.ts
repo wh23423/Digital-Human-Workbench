@@ -14,6 +14,7 @@ import { internalRouter, isWorkerOnline } from './routes/internal.js';
 import { kaikouRouter } from './routes/kaikou.js';
 import { workbenchRouter } from './routes/workbench.js';
 import { storageRouter } from './storage.js';
+import { isMediaToolchainAvailable } from './media.js';
 import { buildAllowedCorsOrigins, safeTokenEqual } from './security.js';
 
 function extractAuthToken(req: express.Request): string | null {
@@ -54,6 +55,18 @@ function requireLocalAuth(
   next();
 }
 
+function isPrivateLanHostname(hostname: string): boolean {
+  const host = hostname.replace(/^\[|\]$/g, '');
+  if (/^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  if (/^192\.168\.\d{1,3}\.\d{1,3}$/.test(host)) return true;
+  const m = /^172\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(host);
+  if (m) {
+    const second = Number(m[1]);
+    if (second >= 16 && second <= 31) return true;
+  }
+  return /^(fc|fd)[0-9a-f:]+$/i.test(host);
+}
+
 function isAllowedHostHeader(hostHeader: string | undefined): boolean {
   if (!hostHeader) return true;
   const trimmed = hostHeader.trim().toLowerCase();
@@ -67,14 +80,24 @@ function isAllowedHostHeader(hostHeader: string | undefined): boolean {
   } else {
     hostname = trimmed.split(':')[0] || '';
   }
+  const extra = (process.env.ALLOWED_HOSTS || '')
+    .split(',')
+    .map((item) => item.trim().toLowerCase())
+    .filter(Boolean);
   const allowedHosts = new Set([
     'localhost',
     '127.0.0.1',
     '[::1]',
     '::1',
     config.apiHost.toLowerCase(),
+    ...extra,
   ]);
-  return allowedHosts.has(hostname);
+  if (allowedHosts.has(hostname)) return true;
+  const allowLan =
+    process.env.ALLOW_LAN_HOSTS === 'true' ||
+    config.apiHost === '0.0.0.0' ||
+    config.apiHost === '::';
+  return allowLan && isPrivateLanHostname(hostname);
 }
 
 export function createApp(): express.Express {
@@ -89,7 +112,7 @@ export function createApp(): express.Express {
     if (!isAllowedHostHeader(req.header('host'))) {
       res.status(403).json({
         code: 'HOST_FORBIDDEN',
-        error: 'Invalid Host header',
+        error: `Host 不在允许列表。请使用 http://127.0.0.1:${config.apiPort} 访问；局域网或远程渲染进程请设置 ALLOWED_HOSTS 或 ALLOW_LAN_HOSTS=true。`,
       });
       return;
     }
@@ -125,7 +148,11 @@ export function createApp(): express.Express {
   app.get('/health', (_req, res) => {
     res.json({
       ok: true,
+      version: '1.0.4',
       workerOnline: isWorkerOnline(),
+      ffmpegAvailable: isMediaToolchainAvailable(),
+      runtimeRoot: config.runtimeRoot,
+      dataDir: config.dataDir,
     });
   });
 

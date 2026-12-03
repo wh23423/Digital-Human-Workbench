@@ -19,7 +19,7 @@ import {
 } from '@dh/shared';
 import { config } from '../config.js';
 import { db } from '../db.js';
-import { FFMPEG_BIN, probeMedia } from '../media.js';
+import { FFMPEG_BIN, isMissingMediaToolError, probeMedia } from '../media.js';
 import { getSystemMetrics, subscribeSystemMetrics } from '../metrics.js';
 import {
   type EnvRepairAction,
@@ -28,7 +28,9 @@ import {
 } from '../env-doctor.js';
 import { generateDraftTimeline } from '../providers/agent.js';
 import {
+  ensureAssetInProject,
   findAvatarProfileByPrimaryAsset,
+  getAvatarProfile,
   getDefaultAvatarProfile,
   updateAvatarProfileHeyGenAssetId,
 } from '../providers/avatar-profiles.js';
@@ -113,6 +115,45 @@ export function mapJobRow(row: Record<string, unknown>): JobRecord {
   };
 }
 
+export function expireStalePendingAssets(projectId?: string): number {
+  const timeoutMs = Number(process.env.PENDING_ASSET_TIMEOUT_MS || 15 * 60 * 1000);
+  const safeMs = Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : 15 * 60 * 1000;
+  const cutoff = new Date(Date.now() - safeMs).toISOString();
+  const info = projectId
+    ? db
+        .prepare(
+          `UPDATE assets SET status = 'failed'
+           WHERE status = 'pending' AND project_id = ? AND created_at < ?`,
+        )
+        .run(projectId, cutoff)
+    : db
+        .prepare(
+          `UPDATE assets SET status = 'failed'
+           WHERE status = 'pending' AND created_at < ?`,
+        )
+        .run(cutoff);
+  return Number(info.changes || 0);
+}
+
+function projectExists(projectId: string): boolean {
+  return Boolean(db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId));
+}
+
+function rejectMissingProject(res: express.Response, projectId: string): boolean {
+  if (projectExists(projectId)) return false;
+  res.status(404).json({ code: 'PROJECT_NOT_FOUND', error: '项目不存在' });
+  return true;
+}
+
+function firstReadyAsset(
+  assetsById: Map<string, AssetRecord>,
+  predicate: (asset: AssetRecord) => boolean,
+): AssetRecord | undefined {
+  return Array.from(assetsById.values()).find(
+    (asset) => asset.status === 'ready' && predicate(asset),
+  );
+}
+
 export function getProjectAssetsMap(projectId: string): Map<string, AssetRecord> {
   const rows = db
     .prepare('SELECT * FROM assets WHERE project_id = ?')
@@ -186,7 +227,8 @@ export function insertDraftRevision(params: {
       db.exec('ROLLBACK');
       throw new WorkbenchRouteError(
         409,
-        `Draft conflict: base revision ${params.expectedBaseRevision} is outdated (latest is ${maxRevRow.maxRev})`,
+        `草稿版本冲突：你基于的版本 ${params.expectedBaseRevision} 已过期（最新版本为 ${maxRevRow.maxRev}）。请重新加载最新草稿，或选择覆盖保存。`,
+        { latestRevision: maxRevRow.maxRev },
       );
     }
 
@@ -674,6 +716,8 @@ workbenchRouter.post('/projects', (req, res) => {
 });
 
 workbenchRouter.get('/video-projects/:projectId/assets', (req, res) => {
+  if (rejectMissingProject(res, req.params.projectId)) return;
+  expireStalePendingAssets(req.params.projectId);
   const rows = db
     .prepare('SELECT * FROM assets WHERE project_id = ? ORDER BY created_at DESC')
     .all(req.params.projectId) as Record<string, unknown>[];
@@ -780,22 +824,38 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
 
   const allDrafts = db
     .prepare(
-      `SELECT id, revision, narration_asset_id, timeline_json
+      `SELECT id, project_id, revision, narration_asset_id, timeline_json
        FROM drafts
-       WHERE project_id = ?
        ORDER BY revision DESC`,
     )
-    .all(projectId) as Array<{
+    .all() as Array<{
     id: string;
+    project_id: string;
     revision: number;
     narration_asset_id: string | null;
     timeline_json: string;
   }>;
   for (const draftRow of allDrafts) {
-    if (
-      draftRow.narration_asset_id === assetId ||
-      draftRow.timeline_json.includes(`"${assetId}"`)
-    ) {
+    let referenced = draftRow.narration_asset_id === assetId;
+    if (!referenced) {
+      try {
+        const timeline = JSON.parse(draftRow.timeline_json) as {
+          narration?: { assetId?: string };
+          music?: { assetId?: string };
+          clips?: Array<{ assetId?: string }>;
+        };
+        const ids = new Set<string>();
+        if (timeline.narration?.assetId) ids.add(timeline.narration.assetId);
+        if (timeline.music?.assetId) ids.add(timeline.music.assetId);
+        for (const clip of timeline.clips || []) {
+          if (clip.assetId) ids.add(clip.assetId);
+        }
+        referenced = ids.has(assetId);
+      } catch {
+        referenced = draftRow.timeline_json.includes(assetId);
+      }
+    }
+    if (referenced) {
       references.push({
         type: 'draft',
         id: draftRow.id,
@@ -803,6 +863,17 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
       });
       break;
     }
+  }
+
+  const clipCache = db
+    .prepare('SELECT cache_key FROM avatar_clip_cache WHERE asset_id = ? LIMIT 1')
+    .get(assetId) as { cache_key: string } | undefined;
+  if (clipCache) {
+    references.push({
+      type: 'avatar_clip',
+      id: clipCache.cache_key,
+      name: '已生成的数字人片段',
+    });
   }
 
   const activeJobs = db
@@ -824,6 +895,7 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
       saved_voice: '已保存音色',
       draft: '当前草稿时间轴',
       job: '进行中渲染任务',
+      avatar_clip: '数字人片段缓存',
     };
     res.status(409).json({
       code: 'ASSET_IN_USE',
@@ -894,6 +966,15 @@ workbenchRouter.post('/video-projects/:projectId/assets/:assetId/complete', asyn
     });
   } catch (err) {
     console.error('[workbench/assets/complete] Media probe failed:', err);
+    if (isMissingMediaToolError(err)) {
+      db.prepare("UPDATE assets SET status = 'pending' WHERE id = ?").run(assetId);
+      res.status(503).json({
+        code: 'FFMPEG_MISSING',
+        error:
+          '服务器未安装 FFmpeg/FFprobe，素材已保留为待处理，安装后可重新完成入库。请打开「环境体检」安装修复。',
+      });
+      return;
+    }
     db.prepare("UPDATE assets SET status = 'failed' WHERE id = ?").run(assetId);
     try {
       if (fs.existsSync(absPath)) fs.rmSync(absPath, { force: true });
@@ -905,6 +986,46 @@ workbenchRouter.post('/video-projects/:projectId/assets/:assetId/complete', asyn
       error: '媒体文件解析失败，请确认文件完整且格式受支持',
     });
   }
+});
+
+workbenchRouter.post('/video-projects/:projectId/assets/:assetId/upload-url', (req, res) => {
+  if (rejectMissingProject(res, req.params.projectId)) return;
+  const row = db
+    .prepare('SELECT * FROM assets WHERE id = ? AND project_id = ?')
+    .get(req.params.assetId, req.params.projectId) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({ error: '找不到素材' });
+    return;
+  }
+  const asset = mapAssetRow(row);
+  if (asset.status === 'ready') {
+    res.status(409).json({ error: '素材已入库，不能重新申请上传地址' });
+    return;
+  }
+  db.prepare(`UPDATE assets SET status = 'pending' WHERE id = ?`).run(asset.id);
+  res.json({
+    assetId: asset.id,
+    storageKey: asset.storageKey,
+    uploadUrl: createUploadUrl(asset.storageKey, 900),
+  });
+});
+
+workbenchRouter.post('/video-projects/:projectId/assets/:assetId/fail', (req, res) => {
+  if (rejectMissingProject(res, req.params.projectId)) return;
+  const row = db
+    .prepare('SELECT * FROM assets WHERE id = ? AND project_id = ?')
+    .get(req.params.assetId, req.params.projectId) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({ error: '找不到素材' });
+    return;
+  }
+  const asset = mapAssetRow(row);
+  if (asset.status === 'ready') {
+    res.status(409).json({ error: '已入库素材不能标记为失败，如需移除请删除' });
+    return;
+  }
+  db.prepare(`UPDATE assets SET status = 'failed' WHERE id = ?`).run(asset.id);
+  res.json({ assetId: asset.id, status: 'failed' });
 });
 
 workbenchRouter.post('/video-projects/:projectId/narrations', async (req, res) => {
@@ -929,6 +1050,19 @@ workbenchRouter.post('/video-projects/:projectId/narrations', async (req, res) =
   const withTimestamps =
     typeof req.body?.withTimestamps === 'boolean' ? req.body.withTimestamps : undefined;
   const audioAssetId = req.body?.audioAssetId ? String(req.body.audioAssetId) : undefined;
+  const allowedEngines = new Set(['breeze-local', 'breeze-api', 'edge-tts', 'windows-sapi']);
+  if (
+    req.body?.engine !== undefined &&
+    req.body?.engine !== null &&
+    String(req.body.engine).trim() !== '' &&
+    !allowedEngines.has(String(req.body.engine))
+  ) {
+    res.status(400).json({
+      code: 'INVALID_ENGINE',
+      error: '不支持的语音引擎。可选值：breeze-local、breeze-api、edge-tts、windows-sapi',
+    });
+    return;
+  }
   const engine = req.body?.engine as
     | 'breeze-local'
     | 'breeze-api'
@@ -1147,7 +1281,9 @@ workbenchRouter.post('/video-projects/:projectId/narrations', async (req, res) =
 
 workbenchRouter.post('/video-projects/:projectId/drafts', async (req, res) => {
   const { projectId } = req.params;
-  const assetsById = getProjectAssetsMap(projectId);
+  if (rejectMissingProject(res, projectId)) return;
+  expireStalePendingAssets(projectId);
+  let assetsById = getProjectAssetsMap(projectId);
 
   let narrationAssetId = req.body?.narrationAssetId
     ? String(req.body.narrationAssetId)
@@ -1170,28 +1306,51 @@ workbenchRouter.post('/video-projects/:projectId/drafts', async (req, res) => {
     }
   }
 
-  const narrationAsset = narrationAssetId
-    ? assetsById.get(narrationAssetId)
-    : Array.from(assetsById.values()).find(
-        (a) => a.kind === 'narration' || a.kind === 'audio',
-      );
-  if (!narrationAsset || narrationAsset.status !== 'ready') {
-    res.status(400).json({ error: 'No ready narration asset available' });
+  const narrationCandidate = narrationAssetId ? assetsById.get(narrationAssetId) : undefined;
+  const narrationAsset =
+    narrationCandidate && narrationCandidate.status === 'ready'
+      ? narrationCandidate
+      : firstReadyAsset(
+          assetsById,
+          (a) => a.kind === 'narration' || a.kind === 'audio',
+        );
+  if (!narrationAsset) {
+    res.status(400).json({ error: '没有就绪的口播或音频素材' });
     return;
   }
 
-  const defaultProfile = getDefaultAvatarProfile(projectId);
-  const portraitAssetId = req.body?.portraitAssetId
+  const requestedProfileId = req.body?.avatarProfileId
+    ? String(req.body.avatarProfileId)
+    : undefined;
+  const selectedProfile = requestedProfileId
+    ? getAvatarProfile(requestedProfileId)
+    : getDefaultAvatarProfile(projectId);
+  const explicitPortraitId = req.body?.portraitAssetId
     ? String(req.body.portraitAssetId)
-    : defaultProfile?.primaryImageAssetId;
-  const portraitAsset = portraitAssetId
-    ? assetsById.get(portraitAssetId)
-    : Array.from(assetsById.values()).find(
-        (a) => a.kind === 'portrait' || a.kind === 'avatar',
-      ) || Array.from(assetsById.values()).find((a) => a.kind === 'image');
+    : undefined;
+  let portraitAssetId = explicitPortraitId || selectedProfile?.primaryImageAssetId;
+  let portraitAsset = portraitAssetId ? assetsById.get(portraitAssetId) : undefined;
+  if (!portraitAsset || portraitAsset.status !== 'ready') {
+    const importId = selectedProfile?.primaryImageAssetId || explicitPortraitId;
+    if (importId) {
+      try {
+        const localId = ensureAssetInProject(projectId, importId);
+        assetsById = getProjectAssetsMap(projectId);
+        portraitAsset = assetsById.get(localId);
+        portraitAssetId = localId;
+      } catch {
+        portraitAsset = undefined;
+      }
+    }
+  }
+  if (!portraitAsset || portraitAsset.status !== 'ready') {
+    portraitAsset =
+      firstReadyAsset(assetsById, (a) => a.kind === 'portrait' || a.kind === 'avatar') ||
+      firstReadyAsset(assetsById, (a) => a.kind === 'image');
+  }
 
   if (!portraitAsset || portraitAsset.status !== 'ready') {
-    res.status(400).json({ error: 'No ready portrait/avatar asset available' });
+    res.status(400).json({ error: '没有就绪的形象或人像素材' });
     return;
   }
 
@@ -1279,6 +1438,7 @@ workbenchRouter.post('/video-projects/:projectId/drafts', async (req, res) => {
 });
 
 workbenchRouter.get('/video-projects/:projectId/drafts', (req, res) => {
+  if (rejectMissingProject(res, req.params.projectId)) return;
   const rows = db
     .prepare('SELECT * FROM drafts WHERE project_id = ? ORDER BY revision DESC')
     .all(req.params.projectId) as Record<string, unknown>[];
@@ -1287,6 +1447,7 @@ workbenchRouter.get('/video-projects/:projectId/drafts', (req, res) => {
 
 workbenchRouter.get('/video-projects/:projectId/drafts/latest', (req, res) => {
   const { projectId } = req.params;
+  if (rejectMissingProject(res, projectId)) return;
   const row = db
     .prepare(
       'SELECT * FROM drafts WHERE project_id = ? ORDER BY revision DESC LIMIT 1',
@@ -1310,6 +1471,7 @@ workbenchRouter.get('/video-projects/:projectId/drafts/latest', (req, res) => {
 
 workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
   const { projectId } = req.params;
+  if (rejectMissingProject(res, projectId)) return;
   const renderRows = db
     .prepare(
       `SELECT * FROM jobs
@@ -1333,7 +1495,7 @@ workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
         draftRevision: row.draft_revision != null ? Number(row.draft_revision) : null,
         outputKey,
         downloadUrl: createDownloadUrl(outputKey, 3600),
-        localPath,
+        localPath: outputKey,
         exists,
         sizeBytes,
         createdAt: String(row.created_at),
@@ -1357,7 +1519,7 @@ workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
       name: asset.name,
       mimeType: asset.mimeType,
       previewUrl: createDownloadUrl(asset.storageKey, 3600),
-      localPath,
+      localPath: asset.storageKey,
       exists: fs.existsSync(localPath),
       width: asset.width ?? null,
       height: asset.height ?? null,
@@ -1367,15 +1529,12 @@ workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
     };
   });
 
-  const rendersDir = path.join(config.storageDir, 'projects', projectId, 'renders');
-  const avatarsDir = path.join(config.storageDir, 'projects', projectId, 'avatars');
   res.json({
     renders,
     avatarClips,
     storageDirs: {
-      rendersDir,
-      avatarsDir,
-      storageRoot: config.storageDir,
+      rendersDir: `projects/${projectId}/renders`,
+      avatarsDir: `projects/${projectId}/avatars`,
     },
   });
 });
@@ -1458,6 +1617,7 @@ workbenchRouter.get('/video-projects/:projectId/drafts/:revision', (req, res) =>
 workbenchRouter.put('/video-projects/:projectId/drafts/:revision', (req, res) => {
   const { projectId } = req.params;
   const baseRevision = Number(req.params.revision);
+  const overwrite = req.body?.overwrite === true;
 
   const rawTimeline = req.body?.timeline;
   const assetsById = getProjectAssetsMap(projectId);
@@ -1474,12 +1634,16 @@ workbenchRouter.put('/video-projects/:projectId/drafts/:revision', (req, res) =>
       timeline: validation.timeline,
       narrationAssetId: validation.timeline.narration.assetId,
       status: 'ready',
-      expectedBaseRevision: baseRevision,
+      expectedBaseRevision: overwrite ? undefined : baseRevision,
     });
     draftId = inserted.draftId;
   } catch (err) {
     if (err instanceof WorkbenchRouteError) {
-      res.status(err.statusCode).json({ error: err.message });
+      res.status(err.statusCode).json({
+        code: err.statusCode === 409 ? 'DRAFT_CONFLICT' : 'WORKBENCH_ERROR',
+        error: err.message,
+        ...(err.details ? { details: err.details } : {}),
+      });
       return;
     }
     throw err;
@@ -1537,8 +1701,8 @@ workbenchRouter.post(
     let assetsById = getProjectAssetsMap(projectId);
 
     const narrationAsset = assetsById.get(timeline.narration.assetId);
-    if (!narrationAsset) {
-      res.status(400).json({ error: 'Narration asset missing' });
+    if (!narrationAsset || narrationAsset.status !== 'ready') {
+      res.status(400).json({ error: '口播素材缺失或尚未就绪' });
       return;
     }
 
@@ -1546,10 +1710,28 @@ workbenchRouter.post(
     const explicitPortrait = parsedBody.data.portraitAssetId
       ? assetsById.get(parsedBody.data.portraitAssetId)
       : undefined;
-    const fallbackPortrait =
-      explicitPortrait ||
-      (defaultProfile ? assetsById.get(defaultProfile.primaryImageAssetId) : undefined) ||
-      Array.from(assetsById.values()).find((a) => a.kind === 'portrait');
+    let fallbackPortrait =
+      explicitPortrait && explicitPortrait.status === 'ready'
+        ? explicitPortrait
+        : defaultProfile
+          ? assetsById.get(defaultProfile.primaryImageAssetId)
+          : undefined;
+    if (!fallbackPortrait || fallbackPortrait.status !== 'ready') {
+      const importId =
+        defaultProfile?.primaryImageAssetId || parsedBody.data.portraitAssetId;
+      if (importId) {
+        try {
+          const localId = ensureAssetInProject(projectId, importId);
+          assetsById = getProjectAssetsMap(projectId);
+          fallbackPortrait = assetsById.get(localId);
+        } catch {
+          fallbackPortrait = undefined;
+        }
+      }
+    }
+    if (!fallbackPortrait || fallbackPortrait.status !== 'ready') {
+      fallbackPortrait = firstReadyAsset(assetsById, (a) => a.kind === 'portrait');
+    }
 
     const avatarClipEntries = timeline.clips
       .map((clip, index) => ({ clip, index }))
@@ -1858,6 +2040,7 @@ workbenchRouter.post('/video-projects/:projectId/renders', (req, res) => {
 });
 
 workbenchRouter.get('/video-projects/:projectId/jobs', (req, res) => {
+  if (rejectMissingProject(res, req.params.projectId)) return;
   const rows = db
     .prepare('SELECT * FROM jobs WHERE project_id = ? ORDER BY created_at DESC LIMIT 50')
     .all(req.params.projectId) as Record<string, unknown>[];
@@ -2026,10 +2209,21 @@ workbenchRouter.post('/video-projects/:projectId/demo-assets', async (req, res) 
       });
     }
 
-    res.status(201).json({ assets: created });
+    res.status(201).json({
+      assets: created,
+      message: `已入库 ${created.length} 个演示素材`,
+    });
   } catch (err) {
+    if (isMissingMediaToolError(err)) {
+      res.status(503).json({
+        code: 'FFMPEG_MISSING',
+        error: '服务器未安装 FFmpeg/FFprobe，无法生成演示素材。请打开「环境体检」安装修复。',
+      });
+      return;
+    }
     res.status(500).json({
-      error: err instanceof Error ? err.message : String(err),
+      code: 'DEMO_ASSETS_FAILED',
+      error: '生成演示素材失败，请稍后重试',
     });
   }
 });

@@ -186,8 +186,14 @@ storageRouter.put('/upload/:token', (req, res) => {
     }
   };
 
-  req.on('aborted', cleanupPartial);
-  req.on('error', cleanupPartial);
+  const failUpload = () => {
+    cleanupPartial();
+    // R-02: a failed or aborted PUT must not burn the one-time token
+    consumedUploadJtis.delete(tokenKey);
+  };
+
+  req.on('aborted', failUpload);
+  req.on('error', failUpload);
 
   req.on('data', (chunk: Buffer) => {
     if (aborted) return;
@@ -196,10 +202,11 @@ storageRouter.put('/upload/:token', (req, res) => {
       cleanupPartial();
       req.unpipe(writeStream);
       req.resume();
+      consumedUploadJtis.delete(tokenKey);
       if (!res.headersSent) {
         res.status(413).json({
           code: 'PAYLOAD_TOO_LARGE',
-          error: `Upload exceeds maximum allowed size (${maxBytes} bytes)`,
+          error: `上传超过允许的最大体积（${maxBytes} 字节）`,
         });
       }
       return;
@@ -210,13 +217,17 @@ storageRouter.put('/upload/:token', (req, res) => {
   req.pipe(writeStream);
 
   writeStream.on('finish', () => {
-    if (aborted || res.headersSent) return;
+    if (aborted || res.headersSent) {
+      consumedUploadJtis.delete(tokenKey);
+      return;
+    }
     try {
       fs.renameSync(tempPath, destPath);
     } catch (err) {
       cleanupPartial();
+      consumedUploadJtis.delete(tokenKey);
       res.status(500).json({
-        error: err instanceof Error ? err.message : 'Failed to finalize upload',
+        error: err instanceof Error ? err.message : '上传收尾失败，请重试',
       });
       return;
     }
@@ -229,6 +240,7 @@ storageRouter.put('/upload/:token', (req, res) => {
 
   writeStream.on('error', (err) => {
     cleanupPartial();
+    consumedUploadJtis.delete(tokenKey);
     if (res.headersSent) return;
     res.status(500).json({ error: err.message });
   });

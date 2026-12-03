@@ -159,6 +159,52 @@ export function getDefaultAvatarProfile(
   return row ? mapAvatarProfileRow(row) : null;
 }
 
+export function ensureAssetInProject(projectId: string, assetId: string): string {
+  const src = db.prepare('SELECT * FROM assets WHERE id = ?').get(assetId) as
+    | Record<string, unknown>
+    | undefined;
+  if (!src) {
+    throw new Error(`找不到素材：${assetId}`);
+  }
+  if (String(src.status) !== 'ready') {
+    throw new Error('素材尚未就绪，不能跨项目复用');
+  }
+  if (String(src.project_id) === projectId) return assetId;
+
+  const existing = db
+    .prepare(
+      `SELECT id FROM assets
+       WHERE project_id = ? AND storage_key = ? AND status = 'ready'
+       LIMIT 1`,
+    )
+    .get(projectId, String(src.storage_key)) as { id: string } | undefined;
+  if (existing) return existing.id;
+
+  const newId = `ast_${crypto.randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+  db.prepare(
+    `INSERT INTO assets (
+      id, project_id, kind, name, mime_type, storage_key, sha256, size_bytes,
+      width, height, duration_ms, fps, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ready', ?)`,
+  ).run(
+    newId,
+    projectId,
+    String(src.kind),
+    String(src.name),
+    String(src.mime_type),
+    String(src.storage_key),
+    String(src.sha256 || ''),
+    Number(src.size_bytes || 0),
+    src.width == null ? null : Number(src.width),
+    src.height == null ? null : Number(src.height),
+    src.duration_ms == null ? null : Number(src.duration_ms),
+    src.fps == null ? null : Number(src.fps),
+    now,
+  );
+  return newId;
+}
+
 export function findAvatarProfileByPrimaryAsset(
   projectId: string,
   primaryImageAssetId: string,

@@ -123,7 +123,7 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
   '2024-11-05',
 ] as const;
 const MCP_SERVER_NAME = 'digital-human-workbench-mcp';
-const MCP_SERVER_VERSION = '1.0.0';
+const MCP_SERVER_VERSION = '1.0.4';
 const MCP_SESSION_TTL_MS = 30 * 60 * 1000;
 const MCP_MAX_SESSIONS = 100;
 const MCP_MAX_SSE_CLIENTS = 20;
@@ -478,7 +478,11 @@ export async function callMcpTool(
   rawArgs: Record<string, unknown> = {},
 ): Promise<{ ok: boolean; durationMs: number; result?: unknown; error?: string }> {
   const t0 = performance.now();
-  const projectId = String(rawArgs.projectId || 'proj_default');
+  const explicitProjectId =
+    rawArgs.projectId !== undefined && rawArgs.projectId !== null
+      ? String(rawArgs.projectId).trim()
+      : '';
+  const projectId = explicitProjectId || 'proj_default';
   const activeId = `act_${crypto.randomUUID().slice(0, 8)}`;
   const argsSummary = formatArgsSummary(rawArgs);
   activeCallMap.set(activeId, {
@@ -490,6 +494,24 @@ export async function callMcpTool(
   });
 
   try {
+    const toolsRequiringProject = new Set([
+      'workbench_list_assets',
+      'workbench_synthesize_narration',
+      'workbench_generate_draft',
+      'workbench_generate_avatar_clips',
+      'workbench_submit_render',
+      'workbench_list_avatar_profiles',
+      'workbench_create_avatar_profile',
+    ]);
+    if (toolsRequiringProject.has(toolName) && !explicitProjectId) {
+      throw new Error('缺少 projectId，请明确指定要操作的项目');
+    }
+    if (explicitProjectId && toolName !== 'workbench_list_projects') {
+      const exists = db.prepare('SELECT id FROM projects WHERE id = ?').get(explicitProjectId);
+      if (!exists) {
+        throw new Error(`Project not found: ${explicitProjectId}`);
+      }
+    }
     let result: unknown;
 
     switch (toolName) {
@@ -1121,9 +1143,9 @@ function extractScriptFromPrompt(prompt: string): string {
     return colonMatch[1].trim();
   }
   if (prompt.includes('停顿')) {
-    return '欢迎使用数字人智能工作台，[停顿0.8s]现在由 MCP Agent 自动协同 Breeze TTS 2 与本地渲染管线为您完成制作。';
+    return '欢迎使用数字人工作台，[停顿0.8s]现在由智能助手协同语音合成与本地渲染完成制作。';
   }
-  return '欢迎使用数字人智能工作台，现在由 MCP Agent 自动完成语音合成与剪辑编排。';
+  return '欢迎使用数字人工作台，现在由智能助手完成语音合成与剪辑编排。';
 }
 
 function extractStyleInstruction(prompt: string): string {
@@ -1816,9 +1838,10 @@ agentMcpApiRouter.get('/mcp/info', (_req, res) => {
   const bridgeScriptPath = path
     .join(config.repoRoot, 'scripts', 'mcp-stdio-bridge.mjs')
     .replace(/\\/g, '/');
-  const codexConfigSnippet = `[mcp_servers.digital-human-workbench]\nurl = "${endpointUrl}"`;
-  const codexCliCommand = `codex mcp add digital-human-workbench --url ${endpointUrl}`;
-  const codexStdioConfigSnippet = `[mcp_servers.digital-human-workbench]\ncommand = "node"\nargs = ["${bridgeScriptPath}"]\nenv = { WORKBENCH_MCP_URL = "${endpointUrl}" }`;
+  const bearer = `Bearer ${config.apiAuthToken}`;
+  const codexConfigSnippet = `[mcp_servers.digital-human-workbench]\nurl = "${endpointUrl}"\nhttp_headers = { Authorization = "${bearer}" }`;
+  const codexCliCommand = `codex mcp add digital-human-workbench --url ${endpointUrl} --bearer-token-env-var WORKBENCH_AUTH_TOKEN`;
+  const codexStdioConfigSnippet = `[mcp_servers.digital-human-workbench]\ncommand = "node"\nargs = ["${bridgeScriptPath}"]\nenv = { WORKBENCH_MCP_URL = "${endpointUrl}", WORKBENCH_AUTH_TOKEN = "${config.apiAuthToken}" }`;
 
   res.json({
     ok: true,
@@ -1837,6 +1860,9 @@ agentMcpApiRouter.get('/mcp/info', (_req, res) => {
       mcpServers: {
         'digital-human-workbench': {
           url: endpointUrl,
+          headers: {
+            Authorization: bearer,
+          },
         },
       },
     },

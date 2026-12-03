@@ -59,7 +59,7 @@ export const HEYGEN_USAGE_SPEC: HeyGenUsageSpec = {
   apiKeySettingsUrl: 'https://app.heygen.com/developers/api',
   clipDurationRangeSec: { min: 2, max: 60 },
   billingRule:
-    '按整秒向上取整进行上限估算（Math.ceil(durationSec)，实际扣费以 HeyGen 账户结算规则与折扣为准）；单段音频支持 2–60 秒；Avatar 6 Turbo 1080p 约 10 积分/秒（$0.05/秒）、2K 约 18 积分/秒（$0.09/秒）；Avatar 6 标准版 1080p 约 20 积分/秒（$0.10/秒）、2K 约 29 积分/秒（$0.145/秒）。',
+    '这里显示的是按整秒向上取整的上限估算，不是账单实扣。实际扣费以 HeyGen 账户结算、折扣和短片编码偏差为准，工作台不会为了对账去调用付费生成接口。单段音频支持 2–60 秒；Avatar 6 Turbo 1080p 约 10 积分/秒（$0.05/秒）、2K 约 18 积分/秒（$0.09/秒）；Avatar 6 标准版 1080p 约 20 积分/秒（$0.10/秒）、2K 约 29 积分/秒（$0.145/秒）。',
   shortClipToleranceNote:
     'HeyGen 返回的短视频成片时长可能存在约 0.1 秒的编码偏差；工作台时间线校验允许最多 3 帧（约 0.1s@30fps）尾帧微差并自动定格补齐。',
   models: [
@@ -678,7 +678,7 @@ export async function getHeyGenStatus(override?: {
       status: 'invalid_or_expired',
       loggedIn: false,
       readyToGenerate: false,
-      message: err?.message || 'HeyGen API Key 无效或已过期（HTTP 401）。',
+      message: 'HeyGen API Key 无效或已过期（HTTP 401）。',
       errorCode: err?.code || 'unauthorized',
       requestId: err?.requestId || requestId,
       checkedAt,
@@ -692,7 +692,7 @@ export async function getHeyGenStatus(override?: {
       status: 'forbidden',
       loggedIn: false,
       readyToGenerate: false,
-      message: err?.message || 'HeyGen API Key 权限不足或被拒绝访问（HTTP 403）。',
+      message: 'HeyGen API Key 权限不足或被拒绝访问（HTTP 403）。',
       errorCode: err?.code || 'forbidden',
       requestId: err?.requestId || requestId,
       checkedAt,

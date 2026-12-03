@@ -19,6 +19,7 @@ import { createDownloadUrl, resolveStoragePath } from '../storage.js';
 import {
   generateHeyGenDirectAvatarClip,
   getHeyGenConfig,
+  getHeyGenPreflight,
   hasEffectiveHeyGenKey,
 } from './heygen.js';
 
@@ -432,6 +433,22 @@ export async function getOrCreateAvatarClip(
 
         try {
           if (candidate === 'heygen-direct') {
+            const preflight = await getHeyGenPreflight({
+              durationSec,
+              model: heygenModel,
+              resolution: heygenResolution,
+            });
+            const balanceBlocker = preflight.blockers.find((item) =>
+              /余额|积分|额度|费用/.test(item),
+            );
+            if (balanceBlocker) {
+              throw new AvatarProviderError(
+                422,
+                'HEYGEN_PREFLIGHT_BLOCKED',
+                balanceBlocker,
+                'heygen-direct',
+              );
+            }
             const directRes = await generateHeyGenDirectAvatarClip({
               cacheKey,
               portraitPath,

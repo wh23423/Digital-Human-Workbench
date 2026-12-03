@@ -286,6 +286,7 @@ async function processJob(
       sizeBytes: verified.sizeBytes,
       videoCodec: verified.videoCodec,
       audioCodec: verified.audioCodec,
+      sha256: verified.sha256,
     } satisfies RenderCompleteRequest);
 
     console.log(

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -31,6 +32,7 @@ export interface VerifiedOutput {
   videoCodec: string;
   audioCodec: string | null;
   sizeBytes: number;
+  sha256: string;
 }
 
 export async function verifyRenderedMp4(filePath: string): Promise<VerifiedOutput> {
@@ -77,6 +79,14 @@ export async function verifyRenderedMp4(filePath: string): Promise<VerifiedOutpu
     throw new Error('Rendered MP4 has invalid duration');
   }
 
+  const sha256 = await new Promise<string>((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('end', () => resolve(hash.digest('hex')));
+    stream.on('error', reject);
+  });
+
   return {
     width: videoStream.width,
     height: videoStream.height,
@@ -84,5 +94,6 @@ export async function verifyRenderedMp4(filePath: string): Promise<VerifiedOutpu
     videoCodec: videoStream.codec_name || 'unknown',
     audioCodec: audioStream?.codec_name ?? null,
     sizeBytes: stat.size,
+    sha256,
   };
 }

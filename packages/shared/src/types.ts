@@ -111,6 +111,7 @@ export interface RenderCompleteRequest {
   sizeBytes: number;
   videoCodec: string;
   audioCodec: string | null;
+  sha256: string;
 }
 
 export interface RenderFailRequest {
@@ -230,6 +231,7 @@ export interface HeyGenConfigUpdateRequest {
 export interface HeyGenConfigUpdateResponse {
   saved: boolean;
   verified: boolean;
+  preservedExistingKey?: boolean;
   status: HeyGenStatusResponse;
 }
 
@@ -478,6 +480,7 @@ export interface BreezeCloudConfigUpdateRequest {
 export interface BreezeCloudConfigUpdateResponse {
   saved: boolean;
   verified: boolean;
+  preservedExistingKey?: boolean;
   status: BreezeCloudStatusResponse;
 }
 

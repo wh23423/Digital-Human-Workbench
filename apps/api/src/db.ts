@@ -72,6 +72,7 @@ db.exec(`
     error_message TEXT,
     attempt INTEGER NOT NULL DEFAULT 0,
     max_attempts INTEGER NOT NULL DEFAULT 3,
+    stall_reclaims INTEGER NOT NULL DEFAULT 0,
     lease_token TEXT,
     lease_expires_at TEXT,
     worker_id TEXT,
@@ -173,6 +174,12 @@ try {
 
 try {
   db.exec(`ALTER TABLE saved_voices ADD COLUMN breeze_cloud_voice_id TEXT`);
+} catch {
+  // column already exists
+}
+
+try {
+  db.exec(`ALTER TABLE jobs ADD COLUMN stall_reclaims INTEGER NOT NULL DEFAULT 0`);
 } catch {
   // column already exists
 }

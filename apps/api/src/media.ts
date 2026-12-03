@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -9,6 +9,9 @@ import { config } from './config.js';
 const execFileAsync = promisify(execFile);
 
 function resolveMediaBinary(tool: 'ffmpeg' | 'ffprobe'): string {
+  if (process.env.DHW_DISABLE_MEDIA_TOOLS === '1') {
+    return path.join(os.tmpdir(), 'dhw-missing-media-tools', tool);
+  }
   const exeName = process.platform === 'win32' ? `${tool}.exe` : tool;
   const envKey = tool === 'ffmpeg' ? 'FFMPEG_PATH' : 'FFPROBE_PATH';
   const envVal = process.env[envKey]?.trim();
@@ -35,6 +38,28 @@ function resolveMediaBinary(tool: 'ffmpeg' | 'ffprobe'): string {
 
 export const FFMPEG_BIN = resolveMediaBinary('ffmpeg');
 export const FFPROBE_BIN = resolveMediaBinary('ffprobe');
+
+let mediaToolchainCache: boolean | null = null;
+
+export function isMediaToolchainAvailable(): boolean {
+  if (process.env.DHW_DISABLE_MEDIA_TOOLS === '1') return false;
+  if (mediaToolchainCache !== null) return mediaToolchainCache;
+  const ffmpeg = resolveMediaBinary('ffmpeg');
+  const ffprobe = resolveMediaBinary('ffprobe');
+  const probe = (bin: string) => {
+    if (bin.includes(path.sep) && !fs.existsSync(bin)) return false;
+    const result = spawnSync(bin, ['-version'], { timeout: 4000, windowsHide: true });
+    return result.status === 0;
+  };
+  mediaToolchainCache = probe(ffmpeg) && probe(ffprobe);
+  return mediaToolchainCache;
+}
+
+export function isMissingMediaToolError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const code = (err as NodeJS.ErrnoException)?.code;
+  return code === 'ENOENT' || /ENOENT|未找到 ffprobe|未找到 ffmpeg/i.test(msg);
+}
 
 export interface MediaProbeResult {
   width: number | null;
@@ -76,8 +101,9 @@ export async function probeMedia(filePath: string): Promise<MediaProbeResult> {
   const sha256 = await computeFileSha256(filePath);
 
   let stdout: string;
+  const ffprobeBin = resolveMediaBinary('ffprobe');
   try {
-    ({ stdout } = await execFileAsync(FFPROBE_BIN, [
+    ({ stdout } = await execFileAsync(ffprobeBin, [
       '-v',
       'quiet',
       '-print_format',
