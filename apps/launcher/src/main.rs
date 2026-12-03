@@ -23,8 +23,7 @@ use windows_sys::Win32::Graphics::Dwm::{
 use wry::{WebContext, WebViewBuilder};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const DEFAULT_REPO_ROOT: &str = r"d:\desktop\数字人项目\数字人";
-const RUNTIME_ROOT: &str = r"E:\DigitalHumanRuntime";
+const LEGACY_RUNTIME_ROOT: &str = r"E:\DigitalHumanRuntime";
 const APP_URL: &str = "http://127.0.0.1:3001";
 const WINDOW_TITLE: &str = "数字人工作台 · 语音与视频创作端";
 
@@ -229,7 +228,7 @@ const LOADING_HTML: &str = r#"<!doctype html>
       <h1>正在启动数字人工作台</h1>
       <p class="sub" id="status-text">正在初始化本地 API 与渲染引擎 (127.0.0.1:3001)…</p>
       <div class="track"><div class="fill"></div></div>
-      <div id="err">本地服务启动超时，请检查 E:\DigitalHumanRuntime\logs\api.log 后重试。</div>
+      <div id="err">本地服务启动超时，请检查程序目录下 runtime\logs\api.log（或 %LOCALAPPDATA%\DigitalHumanWorkbench\logs\api.log）后重试。</div>
     </div>
   </div>
   <script>
@@ -260,9 +259,60 @@ fn find_repo_root() -> PathBuf {
                     return candidate;
                 }
             }
+            return exe_dir.to_path_buf();
         }
     }
-    PathBuf::from(DEFAULT_REPO_ROOT)
+    env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    if fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".dh_write_probe");
+    if fs::write(&probe, b"ok").is_ok() {
+        let _ = fs::remove_file(&probe);
+        true
+    } else {
+        false
+    }
+}
+
+fn resolve_runtime_root(repo_root: &Path) -> PathBuf {
+    if let Ok(custom) = env::var("RUNTIME_ROOT") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if is_dir_writable(&p) {
+                return p;
+            }
+        }
+    }
+    let portable_runtime = repo_root.join("runtime");
+    if is_dir_writable(&portable_runtime) {
+        return portable_runtime;
+    }
+    let legacy = PathBuf::from(LEGACY_RUNTIME_ROOT);
+    if legacy.exists() && is_dir_writable(&legacy) {
+        return legacy;
+    }
+    if let Ok(local_app_data) = env::var("LOCALAPPDATA") {
+        let fallback = PathBuf::from(local_app_data)
+            .join("DigitalHumanWorkbench")
+            .join("runtime");
+        if is_dir_writable(&fallback) {
+            return fallback;
+        }
+    }
+    env::temp_dir().join("DigitalHumanWorkbench")
+}
+
+fn resolve_node_exe(repo_root: &Path) -> PathBuf {
+    let bundled = repo_root.join("runtime-node").join("node.exe");
+    if bundled.exists() {
+        return bundled;
+    }
+    PathBuf::from("node")
 }
 
 fn is_port_open(addr: SocketAddr) -> bool {
@@ -275,18 +325,28 @@ fn log_line(log_path: &Path, msg: &str) {
     }
 }
 
-fn spawn_hidden_node(repo_root: &Path, script_rel: &str, log_path: &Path) -> Option<Child> {
+fn spawn_hidden_node(
+    repo_root: &Path,
+    runtime_root: &Path,
+    script_rel: &str,
+    log_path: &Path,
+) -> Option<Child> {
+    let script_path = repo_root.join(script_rel);
+    if !script_path.exists() {
+        return None;
+    }
     let stdout_file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_path)
         .ok()?;
     let stderr_file = stdout_file.try_clone().ok()?;
+    let node_exe = resolve_node_exe(repo_root);
 
-    Command::new("node")
-        .arg(repo_root.join(script_rel))
+    Command::new(node_exe)
+        .arg(script_path)
         .current_dir(repo_root)
-        .env("RUNTIME_ROOT", RUNTIME_ROOT)
+        .env("RUNTIME_ROOT", runtime_root)
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
         .creation_flags(CREATE_NO_WINDOW)
@@ -456,9 +516,10 @@ fn launch_fallback_browser(profile_dir: &Path, children: &mut Vec<Child>) {
 
 fn main() {
     let repo_root = find_repo_root();
-    let logs_dir = PathBuf::from(RUNTIME_ROOT).join("logs");
-    let webview_profile_dir = PathBuf::from(RUNTIME_ROOT).join("webview2-profile");
-    let chrome_profile_dir = PathBuf::from(RUNTIME_ROOT).join("chrome-app-profile");
+    let runtime_root = resolve_runtime_root(&repo_root);
+    let logs_dir = runtime_root.join("logs");
+    let webview_profile_dir = runtime_root.join("webview2-profile");
+    let chrome_profile_dir = runtime_root.join("chrome-app-profile");
     let _ = fs::create_dir_all(&logs_dir);
     let _ = fs::create_dir_all(&webview_profile_dir);
     let launcher_log = logs_dir.join("launcher.log");
@@ -469,12 +530,18 @@ fn main() {
     let api_already_running = is_port_open(api_addr);
     log_line(
         &launcher_log,
-        &format!("repo_root={} api_already_running={api_already_running}", repo_root.display()),
+        &format!(
+            "repo_root={} runtime_root={} node={} api_already_running={api_already_running}",
+            repo_root.display(),
+            runtime_root.display(),
+            resolve_node_exe(&repo_root).display()
+        ),
     );
 
     if !api_already_running {
         if let Some(api_child) = spawn_hidden_node(
             &repo_root,
+            &runtime_root,
             "apps/api/dist/index.js",
             &logs_dir.join("api.log"),
         ) {
@@ -482,6 +549,7 @@ fn main() {
         }
         if let Some(worker_child) = spawn_hidden_node(
             &repo_root,
+            &runtime_root,
             "apps/render-worker/dist/index.js",
             &logs_dir.join("worker.log"),
         ) {

@@ -1,6 +1,7 @@
 node_modules/
 dist/
 dist-exe/
+dist-portable/
 apps/launcher/target/
 kaikou-voice/
 .impeccable/

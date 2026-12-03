@@ -1,0 +1,128 @@
+import { execSync } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+const outBase = path.join(repoRoot, 'dist-portable');
+const bundleName = 'DigitalHumanWorkbench-win64';
+const bundleDir = path.join(outBase, bundleName);
+const zipName = 'DigitalHumanWorkbench-v1.0.1-win64-portable.zip';
+const zipPath = path.join(outBase, zipName);
+
+const launcherExe = path.join(
+  repoRoot,
+  'apps/launcher/target/release/digital-human-workbench.exe',
+);
+if (!fs.existsSync(launcherExe)) {
+  throw new Error(`Missing launcher binary: ${launcherExe}. Run cargo build --release first.`);
+}
+const webDist = path.join(repoRoot, 'apps/web/dist');
+if (!fs.existsSync(path.join(webDist, 'index.html'))) {
+  throw new Error(`Missing web dist: ${webDist}. Run pnpm run build first.`);
+}
+
+console.log('[pack] Cleaning dist-portable...');
+fs.rmSync(bundleDir, { recursive: true, force: true });
+fs.rmSync(zipPath, { force: true });
+fs.mkdirSync(bundleDir, { recursive: true });
+
+// 1. Copy Rust launcher exe (ASCII filename for universal Windows ZIP compatibility)
+fs.copyFileSync(launcherExe, path.join(bundleDir, 'DigitalHumanWorkbench.exe'));
+fs.mkdirSync(path.join(repoRoot, 'dist-exe'), { recursive: true });
+fs.copyFileSync(launcherExe, path.join(repoRoot, 'dist-exe', '数字人工作台.exe'));
+console.log('[pack] Copied DigitalHumanWorkbench.exe');
+
+// 2. Bundle portable Node.js runtime (zero external Node requirement)
+const nodeDir = path.join(bundleDir, 'runtime-node');
+fs.mkdirSync(nodeDir, { recursive: true });
+fs.copyFileSync(process.execPath, path.join(nodeDir, 'node.exe'));
+console.log(`[pack] Bundled node.exe (${(fs.statSync(process.execPath).size / 1024 / 1024).toFixed(1)} MB)`);
+
+// 3. Deploy standalone @dh/api with flat production node_modules (zero symlinks)
+const apiTarget = path.join(bundleDir, 'apps', 'api');
+fs.mkdirSync(apiTarget, { recursive: true });
+const apiPkg = JSON.parse(
+  fs.readFileSync(path.join(repoRoot, 'apps/api/package.json'), 'utf8'),
+);
+const prodDeps = { ...(apiPkg.dependencies || {}) };
+delete prodDeps['@dh/shared'];
+fs.writeFileSync(
+  path.join(apiTarget, 'package.json'),
+  JSON.stringify(
+    {
+      name: apiPkg.name,
+      version: apiPkg.version,
+      private: true,
+      type: 'module',
+      main: './dist/index.js',
+      dependencies: prodDeps,
+    },
+    null,
+    2,
+  ),
+  'utf8',
+);
+console.log('[pack] Installing flat production dependencies for @dh/api...');
+execSync('npm install --omit=dev --no-audit --no-fund --loglevel=error', {
+  cwd: apiTarget,
+  stdio: 'inherit',
+});
+// Copy @dh/shared directly into node_modules/@dh/shared
+const sharedTarget = path.join(apiTarget, 'node_modules', '@dh', 'shared');
+fs.mkdirSync(sharedTarget, { recursive: true });
+fs.copyFileSync(
+  path.join(repoRoot, 'packages/shared/package.json'),
+  path.join(sharedTarget, 'package.json'),
+);
+fs.cpSync(
+  path.join(repoRoot, 'packages/shared/dist'),
+  path.join(sharedTarget, 'dist'),
+  { recursive: true, force: true },
+);
+
+// Copy built dist & python scripts into apps/api
+fs.cpSync(path.join(repoRoot, 'apps/api/dist'), path.join(apiTarget, 'dist'), {
+  recursive: true,
+  force: true,
+});
+fs.cpSync(path.join(repoRoot, 'apps/api/scripts'), path.join(apiTarget, 'scripts'), {
+  recursive: true,
+  force: true,
+});
+fs.rmSync(path.join(apiTarget, 'scripts', '__pycache__'), { recursive: true, force: true });
+
+// 4. Copy built Web UI
+const webTarget = path.join(bundleDir, 'apps', 'web', 'dist');
+fs.mkdirSync(path.dirname(webTarget), { recursive: true });
+fs.cpSync(webDist, webTarget, { recursive: true, force: true });
+console.log('[pack] Copied apps/web/dist');
+
+// 5. Copy .env.example & quickstart guide
+const envExample = path.join(repoRoot, '.env.example');
+if (fs.existsSync(envExample)) {
+  fs.copyFileSync(envExample, path.join(bundleDir, '.env.example'));
+}
+fs.writeFileSync(
+  path.join(bundleDir, 'README-QUICKSTART.txt'),
+  [
+    '数字人工作台 · Windows 绿色便携版 (v1.0.1)',
+    '==========================================',
+    '1. 请先将整个压缩包解压到任意可写目录（如 D:\\DigitalHumanWorkbench 或桌面文件夹），不要直接在压缩包内双击运行。',
+    '2. 双击「DigitalHumanWorkbench.exe」即可启动（已内置 Node.js 运行时、后端 API 与前端界面，无需单独安装 Node.js 或配置 E 盘）。',
+    '3. 所有运行数据、数据库与日志默认保存在本目录下的 runtime\\ 文件夹中。',
+    '4. 首次打开后，可在顶栏点击「Breeze 云端」或「HeyGen」填入 API Key 开箱创作，或点击「部署到本地」在 NVIDIA 显卡上部署本地语音引擎。',
+    '',
+  ].join('\r\n'),
+  'utf8',
+);
+
+// 6. Create portable ZIP via .NET ZipFile (UTF-8 safe, fast, preserves full folder structure)
+console.log(`[pack] Creating ${zipName}...`);
+execSync(
+  `powershell -NoProfile -Command "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::CreateFromDirectory('${bundleDir}', '${zipPath}', [System.IO.Compression.CompressionLevel]::Optimal, $true)"`,
+  { stdio: 'inherit' },
+);
+const zipMb = (fs.statSync(zipPath).size / 1024 / 1024).toFixed(2);
+console.log(`[pack] Done! ${zipPath} (${zipMb} MB)`);

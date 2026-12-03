@@ -11,7 +11,7 @@
 [![Vite 6](https://img.shields.io/badge/Vite-6-646cff?style=flat-square&logo=vite&logoColor=white)](https://vite.dev/)
 [![Rust Launcher](https://img.shields.io/badge/Windows_Launcher-Rust_0.7MB-dea584?style=flat-square&logo=rust&logoColor=white)](./apps/launcher)
 [![MCP Ready](https://img.shields.io/badge/Agent_MCP-13_Tools-047857?style=flat-square)](./apps/api/src/mcp)
-[![Release](https://img.shields.io/badge/Release-v1.0.0-0369a1?style=flat-square)](https://github.com/wh23423/-/releases)
+[![Release](https://img.shields.io/badge/Release-v1.0.1-0369a1?style=flat-square)](https://github.com/wh23423/-/releases)
 
 <br />
 
@@ -110,9 +110,10 @@ flowchart LR
 
 ## 快速开始
 
-### 方式一：下载 Windows 客户端（推荐）
-1. 前往 [**Releases v1.0.0**](https://github.com/wh23423/-/releases) 下载最新 `DigitalHumanWorkbench-v1.0.0-win64.exe`（或克隆源码后运行）。
-2. 双击启动桌面工作台，在顶栏点击 **Breeze 云端** 或 **HeyGen** 状态胶囊填入 API Key 即可开箱创作。
+### 方式一：下载 Windows 绿色便携版（推荐 · 零依赖开箱即用）
+1. 前往 [**Releases v1.0.1**](https://github.com/wh23423/-/releases/latest) 下载 `DigitalHumanWorkbench-v1.0.1-win64-portable.zip`（约 36 MB，已完整内置 Node.js 运行时、后端 API 与最新前端界面）。
+2. 解压到任意可写文件夹，双击 **`DigitalHumanWorkbench.exe`** 即可启动（无需安装 Node.js、无需配置 `E:` 盘，所有运行数据默认保存在同级 `runtime/` 目录）。
+3. 首次打开后，在顶栏点击 **Breeze 云端** 或 **HeyGen** 状态胶囊填入 API Key 即可开箱创作。
 
 ### 方式二：开发者源码运行
 
