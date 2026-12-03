@@ -11,7 +11,7 @@
 [![Vite 6](https://img.shields.io/badge/Vite-6-646cff?style=flat-square&logo=vite&logoColor=white)](https://vite.dev/)
 [![Rust Launcher](https://img.shields.io/badge/Windows_Launcher-Rust_0.7MB-dea584?style=flat-square&logo=rust&logoColor=white)](./apps/launcher)
 [![MCP Ready](https://img.shields.io/badge/Agent_MCP-13_Tools-047857?style=flat-square)](./apps/api/src/mcp)
-[![Release](https://img.shields.io/badge/Release-v1.0.2-0369a1?style=flat-square)](https://github.com/wh23423/Digital-Human-Workbench/releases)
+[![Release](https://img.shields.io/badge/Release-v1.0.4-0369a1?style=flat-square)](https://github.com/wh23423/Digital-Human-Workbench/releases)
 
 <br />
 
@@ -111,7 +111,7 @@ flowchart LR
 ## 快速开始
 
 ### 方式一：下载 Windows 绿色便携版（推荐 · 零依赖开箱即用）
-1. 前往 [**Releases v1.0.2**](https://github.com/wh23423/Digital-Human-Workbench/releases/latest) 下载 `DigitalHumanWorkbench-v1.0.2-win64-portable.zip`（已完整内置 Node.js 运行时、FFmpeg/FFprobe、后端 API、前端界面以及一键「环境体检与安装修复」工具）。
+1. 前往 [**Releases v1.0.4**](https://github.com/wh23423/Digital-Human-Workbench/releases/latest) 下载 `DigitalHumanWorkbench-v1.0.4-win64-portable.zip`（已完整内置 Node.js 运行时、FFmpeg/FFprobe、后端 API、渲染工作进程、前端界面以及一键「环境体检与安装修复」工具）。
 2. 解压到任意可写文件夹，双击 **`DigitalHumanWorkbench.exe`** 即可启动（无需安装 Node.js、无需配置 `E:` 盘，所有运行数据默认保存在同级 `runtime/` 目录）。
 3. 首次打开后，在顶栏点击 **Breeze 云端** 或 **HeyGen** 状态胶囊填入 API Key 即可开箱创作。
 
@@ -130,15 +130,21 @@ pnpm install
 # 3. 准备环境变量
 cp .env.example .env
 
-# 4. 启动后端 API 与前端开发服务（分别在两个终端运行）
+# 4. 启动后端 API、渲染工作进程与前端开发服务（分别在三个终端运行）
 pnpm run dev:api
+pnpm run dev:worker
 pnpm run dev:web
+
+# 5. 如需本地渲染浏览器（首次）
+pnpm --filter @dh/render-worker run setup:browser
 ```
 
-浏览器访问 `http://127.0.0.1:5173`（或通过 `pnpm run build` 构建生产产物）。
+浏览器访问 `http://127.0.0.1:5173`（或通过 `pnpm run build` 构建生产产物）。渲染工作进程未启动时，步骤 4 的「合成并导出最终成片」会保持禁用并说明原因。
 
 ### 方式三：接入 AI Agent（MCP）
 启动后端服务后，点击工作台顶栏 **Agent MCP** 按钮，在「MCP 接入配置」页签一键复制配置到 **OpenAI Codex** 或 **Antigravity**，即可通过自然语言让 AI 直接调用工作台的 13 项工具完成端到端视频生产。
+
+MCP 接口与普通 API 一样需要本地鉴权。HTTP 配置要带 `Authorization: Bearer <本地令牌>`；stdio 桥接要设置环境变量 `WORKBENCH_AUTH_TOKEN`。令牌写在运行目录的 `.secrets.json`，工作台复制出来的配置片段已经包含当前令牌。不要把令牌提交到仓库。
 
 ---
 

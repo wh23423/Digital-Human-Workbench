@@ -9,7 +9,7 @@ const repoRoot = path.resolve(__dirname, '..');
 const outBase = path.join(repoRoot, 'dist-portable');
 const bundleName = 'DigitalHumanWorkbench-win64';
 const bundleDir = path.join(outBase, bundleName);
-const zipName = 'DigitalHumanWorkbench-v1.0.2-win64-portable.zip';
+const zipName = 'DigitalHumanWorkbench-v1.0.4-win64-portable.zip';
 const zipPath = path.join(outBase, zipName);
 
 function findHostBinary(tool) {
@@ -137,6 +137,54 @@ fs.cpSync(path.join(repoRoot, 'apps/api/scripts'), path.join(apiTarget, 'scripts
 });
 fs.rmSync(path.join(apiTarget, 'scripts', '__pycache__'), { recursive: true, force: true });
 
+// 3b. Bundle render-worker so step 4 final export works offline.
+const workerTarget = path.join(bundleDir, 'apps', 'render-worker');
+fs.mkdirSync(workerTarget, { recursive: true });
+const workerPkg = JSON.parse(
+  fs.readFileSync(path.join(repoRoot, 'apps/render-worker/package.json'), 'utf8'),
+);
+const workerDeps = { ...(workerPkg.dependencies || {}) };
+delete workerDeps['@dh/shared'];
+delete workerDeps['@dh/templates'];
+fs.writeFileSync(
+  path.join(workerTarget, 'package.json'),
+  JSON.stringify(
+    {
+      name: workerPkg.name,
+      version: workerPkg.version,
+      private: true,
+      type: 'module',
+      main: './dist/index.js',
+      dependencies: workerDeps,
+    },
+    null,
+    2,
+  ),
+  'utf8',
+);
+console.log('[pack] Installing flat production dependencies for @dh/render-worker...');
+execSync('npm install --omit=dev --no-audit --no-fund --loglevel=error', {
+  cwd: workerTarget,
+  stdio: 'inherit',
+});
+for (const pkgName of ['shared', 'templates']) {
+  const dest = path.join(workerTarget, 'node_modules', '@dh', pkgName);
+  fs.mkdirSync(dest, { recursive: true });
+  fs.copyFileSync(
+    path.join(repoRoot, 'packages', pkgName, 'package.json'),
+    path.join(dest, 'package.json'),
+  );
+  fs.cpSync(path.join(repoRoot, 'packages', pkgName, 'dist'), path.join(dest, 'dist'), {
+    recursive: true,
+    force: true,
+  });
+}
+fs.cpSync(path.join(repoRoot, 'apps/render-worker/dist'), path.join(workerTarget, 'dist'), {
+  recursive: true,
+  force: true,
+});
+console.log('[pack] Copied apps/render-worker');
+
 // 4. Copy built Web UI
 const webTarget = path.join(bundleDir, 'apps', 'web', 'dist');
 fs.mkdirSync(path.dirname(webTarget), { recursive: true });
@@ -151,10 +199,10 @@ if (fs.existsSync(envExample)) {
 fs.writeFileSync(
   path.join(bundleDir, 'README-QUICKSTART.txt'),
   [
-    '数字人工作台 · Windows 绿色便携版 (v1.0.2)',
+    '数字人工作台 · Windows 绿色便携版 (v1.0.4)',
     '==========================================',
     '1. 请先将整个压缩包解压到任意可写目录（如 D:\\DigitalHumanWorkbench 或桌面文件夹），不要直接在压缩包内双击运行。',
-    '2. 双击「DigitalHumanWorkbench.exe」即可启动（已内置 Node.js、FFmpeg/FFprobe、后端 API 与前端界面，无需单独安装 Node.js 或 FFmpeg）。',
+    '2. 双击「DigitalHumanWorkbench.exe」即可启动（已内置 Node.js、FFmpeg/FFprobe、后端 API、渲染工作进程与前端界面，无需单独安装 Node.js 或 FFmpeg）。',
     '3. 所有运行数据、数据库与日志默认保存在本目录下的 runtime\\ 文件夹中，并自动生成本地鉴权与 AES-256-GCM 加密密钥。',
     '4. 首次打开后，可在顶栏点击「环境体检」检查运行环境并一键安装修复，点击「Breeze 云端」或「HeyGen」填入 API Key 开箱创作。',
     '',

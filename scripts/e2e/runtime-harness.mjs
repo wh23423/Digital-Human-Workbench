@@ -10,7 +10,9 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(__dirname, '../..');
-export const PROD_DB_PATH = 'E:\\DigitalHumanRuntime\\data\\workbench.db';
+export const PROD_DB_PATH =
+  process.env.DHW_GUARD_DB_PATH ||
+  path.join(os.tmpdir(), 'dhw-prod-db-guard', 'workbench.db');
 
 export function captureProdDbSnapshot() {
   if (!fs.existsSync(PROD_DB_PATH)) {
@@ -116,9 +118,13 @@ async function killProcessTree(proc) {
       });
     } else {
       try {
-        proc.kill('SIGKILL');
+        process.kill(-proc.pid, 'SIGKILL');
       } catch {
-        // ignore
+        try {
+          proc.kill('SIGKILL');
+        } catch {
+          // ignore
+        }
       }
     }
   }
@@ -193,6 +199,7 @@ export class TestRuntimeHarness {
     this.apiProc = spawn(process.execPath, cmdArgs, {
       cwd: REPO_ROOT,
       env,
+      detached: process.platform !== 'win32',
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     this.apiProc.stdout.on('data', (chunk) => this.logs.push(chunk.toString('utf8')));

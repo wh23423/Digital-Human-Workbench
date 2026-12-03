@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -8,7 +9,19 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
-const apiBase = 'http://127.0.0.1:3001';
+let apiBase = 'http://127.0.0.1:3001';
+
+function allocatePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      const port = typeof address === 'object' && address ? address.port : 0;
+      server.close(() => resolve(port));
+    });
+    server.on('error', reject);
+  });
+}
 const runtimeRoot = process.env.RUNTIME_ROOT || path.join(repoRoot, 'runtime');
 const tempRoot = process.env.TEMP_DIR || path.join(runtimeRoot, 'temp');
 const inputDir = path.join(tempRoot, 'smoke-inputs');
@@ -42,10 +55,13 @@ async function generateFixtures() {
   return { portrait, broll, recording, music };
 }
 
-function spawnService(filter, args) {
+function spawnService(filter, args, extraEnv = {}) {
+  const unix = process.platform !== 'win32';
   const proc = spawn('pnpm', ['--filter', filter, ...args], {
     cwd: repoRoot,
-    shell: true,
+    shell: !unix,
+    detached: unix,
+    env: { ...process.env, ...extraEnv },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   proc.stdout.on('data', (d) => process.stdout.write(`[${filter}] ${d}`));
@@ -90,9 +106,31 @@ async function uploadAsset(projectId, kind, filePath, mimeType) {
   return asset;
 }
 
+function killService(proc) {
+  if (!proc?.pid) return;
+  if (process.platform === 'win32') {
+    spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore' });
+    return;
+  }
+  try {
+    process.kill(-proc.pid, 'SIGKILL');
+  } catch {
+    try {
+      proc.kill('SIGKILL');
+    } catch {
+      // already gone
+    }
+  }
+}
+
 async function main() {
   const fixtures = await generateFixtures();
-  const apiProc = spawnService('@dh/api', ['exec', 'tsx', 'src/index.ts']);
+  const port = process.env.SMOKE_API_PORT || String(await allocatePort());
+  apiBase = `http://127.0.0.1:${port}`;
+  const apiProc = spawnService('@dh/api', ['exec', 'tsx', 'src/index.ts'], {
+    API_PORT: String(port),
+    PUBLIC_API_BASE: apiBase,
+  });
   let workerProc = null;
 
   try {
@@ -240,13 +278,7 @@ async function main() {
     );
   } finally {
     for (const p of [workerProc, apiProc]) {
-      if (p?.pid) {
-        if (process.platform === 'win32') {
-          spawn('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore' });
-        } else {
-          p.kill();
-        }
-      }
+      killService(p);
     }
     fs.rmSync(inputDir, { recursive: true, force: true });
     fs.rmSync(outputMp4, { force: true });
