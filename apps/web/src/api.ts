@@ -284,14 +284,82 @@ function summarizeApiDetails(details: unknown): string | null {
 }
 
 function localizeApiMessage(message: string, status?: number, errorCode?: string): string {
+  const code = (errorCode || '').toLowerCase();
+
+  // Local auth / origin / host errors
+  if (code === 'unauthorized' && status === 401 && /local authentication token/i.test(message)) {
+    return '本地安全令牌已失效或缺失，请刷新页面重新建立会话。';
+  }
+  if (code === 'cors_origin_forbidden' || code === 'host_forbidden') {
+    return '请求来源受安全策略拦截，请直接通过本机地址 http://127.0.0.1:3001 访问工作台。';
+  }
+
+  // Upload / payload / JSON errors
+  if (code === 'payload_too_large' || status === 413) {
+    return '上传文件或请求内容超出大小限制，请压缩素材体积后重试。';
+  }
+  if (code === 'invalid_json') {
+    return '请求数据格式异常，请刷新页面后重试。';
+  }
+  if (code === 'media_probe_failed') {
+    return '媒体文件解析失败，请确认文件完整且格式受支持（如提示缺少 FFmpeg，请点击右上角「环境体检」一键修复）。';
+  }
+  if (code === 'invalid_audio_asset') {
+    return '所选素材不是已就绪的有效音频文件，请重新选择或上传音频素材。';
+  }
+
+  // Kaikou / Python DSP errors
+  if (code === 'kaikou_dsp_not_installed') {
+    return '本机未安装 Python 音质精修依赖（librosa / pyloudnorm / soundfile / scipy），可直接跳过精修使用原始参考音频，或执行 pip install librosa pyloudnorm soundfile scipy 后重试。';
+  }
+  if (code === 'forbidden_voice_cleanup') {
+    return '为保护账号内已有音色，仅允许清理本次试听流程自动创建的临时云端音色。';
+  }
+
+  // HeyGen & Breeze Cloud provider errors
+  if (code === 'heygen_preflight_blocked') {
+    return message;
+  }
+  if (code === 'insufficient_credit' || status === 402 || /insufficient_credit|requires \d+ credits|insufficient credits/i.test(message)) {
+    return /请前往|积分不足|余额不足/.test(message)
+      ? message
+      : `云端账户余额或积分不足，请先前往服务商控制台充值，或切换其他通道后重试。（${message}）`;
+  }
+  if (
+    code === 'auth_required' ||
+    code === 'invalid_api_key' ||
+    (status === 401 && /unauthorized|authentication required|invalid api key/i.test(message))
+  ) {
+    return '云端 API Key 无效或已过期，请点击右上角对应配置抽屉更新并重新校验密钥。';
+  }
+  if (code === 'rate_limit_exceeded' || status === 429) {
+    return '请求过于频繁触发上游限流（429），请稍候几秒后再重试。';
+  }
+  if (code === 'unconfigured') {
+    return message || '尚未配置云端 API Key，请先在右上角对应配置抽屉中填写并保存。';
+  }
+  if (code === 'invalid_avatar_video' || code === 'heygen_video_too_large') {
+    return '上游返回的视频文件异常或超出大小限制，请重新发起生成。';
+  }
+
+  // Draft / asset / render workflow errors
   if (status === 409 && /Draft conflict/i.test(message)) {
     return '草稿版本已更新（其他窗口或任务已保存新版本），请刷新页面获取最新版本后再保存。';
   }
-  if (errorCode === 'insufficient_credit' || /insufficient_credit|requires \d+ credits/i.test(message)) {
-    return `云端账户积分不足，请先充值或切换本机通道后再重试。（${message}）`;
+  if (code === 'asset_in_use') {
+    return message;
   }
-  if (/fetch failed|ECONNRESET|ETIMEDOUT|network_error/i.test(message)) {
-    return `网络连接上游服务失败，请检查网络或代理设置后重试。（${message}）`;
+  if (code === 'open_folder_failed') {
+    return '当前系统环境不支持自动打开本地文件夹，请点击「复制路径」后手动打开。';
+  }
+  if (/spawn (ffmpeg|ffprobe) ENOENT/i.test(message)) {
+    return '未检测到 FFmpeg / FFprobe 音视频组件，请点击右上角「环境体检」一键安装修复。';
+  }
+  if (/LEASE_EXPIRED|Render worker/i.test(message)) {
+    return '本地渲染任务超时或 Render Worker 未在线，请点击右上角「环境体检」检查渲染浏览器与 Worker 状态后重试。';
+  }
+  if (/Failed to fetch|fetch failed|ECONNRESET|ETIMEDOUT|ENOTFOUND|network_error/i.test(message)) {
+    return `网络连接失败，请检查网络/代理设置或确认本地服务正常运行后重试。（${message}）`;
   }
   if (/Invalid timeline/i.test(message)) {
     return '时间轴校验未通过，请检查字幕内容与片段时长设置。';
@@ -314,7 +382,8 @@ export function formatApiError(err: unknown): string {
     if (err.requestId) parts.push(`(requestId: ${err.requestId})`);
     return parts.join(' ');
   }
-  return err instanceof Error ? err.message : String(err);
+  const raw = err instanceof Error ? err.message : String(err);
+  return localizeApiMessage(raw);
 }
 
 function getLocalAuthToken(): string | null {
@@ -329,7 +398,16 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
   if (token && !headers.has('X-Workbench-Token') && !headers.has('Authorization')) {
     headers.set('X-Workbench-Token', token);
   }
-  const resp = await fetch(url, { ...init, headers });
+  let resp: Response;
+  try {
+    resp = await fetch(url, { ...init, headers });
+  } catch (networkErr) {
+    const msg = networkErr instanceof Error ? networkErr.message : String(networkErr);
+    throw new ApiError(`无法连接到本地工作台服务，请确认 API 服务已启动或刷新页面重试。（${msg}）`, {
+      status: 0,
+      errorCode: 'NETWORK_ERROR',
+    });
+  }
   const rawText = await resp.text();
   let data: Record<string, unknown> | null = null;
   if (rawText) {
@@ -344,9 +422,15 @@ async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
       typeof data?.error === 'string' && data.error.trim()
         ? data.error
         : rawText.trim() || `HTTP ${resp.status}`;
+    const resolvedCode =
+      typeof data?.errorCode === 'string'
+        ? data.errorCode
+        : typeof data?.code === 'string'
+          ? data.code
+          : undefined;
     throw new ApiError(msg, {
       status: resp.status,
-      errorCode: typeof data?.errorCode === 'string' ? data.errorCode : undefined,
+      errorCode: resolvedCode,
       requestId: typeof data?.requestId === 'string' ? data.requestId : undefined,
       channel: typeof data?.channel === 'string' ? data.channel : undefined,
       details: data?.details,
