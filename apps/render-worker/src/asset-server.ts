@@ -36,10 +36,26 @@ export async function startLocalAssetServer(rootDir: string): Promise<{
   const resolvedRoot = path.resolve(rootDir);
 
   const server = http.createServer((req, res) => {
-    const reqPath = decodeURIComponent((req.url || '/').split('?')[0]).replace(/^\/+/, '');
-    const filePath = path.resolve(resolvedRoot, reqPath);
+    let decodedPath: string;
+    try {
+      decodedPath = decodeURIComponent((req.url || '/').split('?')[0]);
+    } catch {
+      res.writeHead(400);
+      res.end('Malformed URL');
+      return;
+    }
 
-    if (!filePath.startsWith(resolvedRoot) || !fs.existsSync(filePath)) {
+    const reqPath = decodedPath.replace(/^\/+/, '');
+    const filePath = path.resolve(resolvedRoot, reqPath);
+    const rootWithSep = resolvedRoot.endsWith(path.sep)
+      ? resolvedRoot
+      : `${resolvedRoot}${path.sep}`;
+    const isInsideRoot =
+      process.platform === 'win32'
+        ? filePath.toLowerCase().startsWith(rootWithSep.toLowerCase())
+        : filePath.startsWith(rootWithSep);
+
+    if (!isInsideRoot || !fs.existsSync(filePath)) {
       res.writeHead(404);
       res.end('Not found');
       return;
@@ -58,18 +74,46 @@ export async function startLocalAssetServer(rootDir: string): Promise<{
 
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('Content-Type', mime);
-    res.setHeader('Access-Control-Allow-Origin', '*');
+
+    const streamFile = (opts?: { start: number; end: number }) => {
+      const stream = opts ? fs.createReadStream(filePath, opts) : fs.createReadStream(filePath);
+      res.on('close', () => {
+        if (!stream.destroyed) stream.destroy();
+      });
+      stream.on('error', () => {
+        if (!res.headersSent) {
+          res.writeHead(404);
+          res.end('File unavailable');
+        } else {
+          res.destroy();
+        }
+      });
+      stream.pipe(res);
+    };
 
     if (range) {
-      const match = /bytes=(\d+)-(\d*)/.exec(range);
-      if (!match) {
-        res.writeHead(416);
+      const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+      if (!match || (!match[1] && !match[2]) || total === 0) {
+        res.writeHead(416, { 'Content-Range': `bytes */${total}` });
         res.end();
         return;
       }
-      const start = Number(match[1]);
-      const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
-      if (start >= total || start > end) {
+      let start: number;
+      let end: number;
+      if (!match[1]) {
+        const suffixLen = Number(match[2]);
+        if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+          res.writeHead(416, { 'Content-Range': `bytes */${total}` });
+          res.end();
+          return;
+        }
+        start = Math.max(0, total - suffixLen);
+        end = total - 1;
+      } else {
+        start = Number(match[1]);
+        end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start >= total || start > end) {
         res.writeHead(416, { 'Content-Range': `bytes */${total}` });
         res.end();
         return;
@@ -78,12 +122,12 @@ export async function startLocalAssetServer(rootDir: string): Promise<{
         'Content-Range': `bytes ${start}-${end}/${total}`,
         'Content-Length': String(end - start + 1),
       });
-      fs.createReadStream(filePath, { start, end }).pipe(res);
+      streamFile({ start, end });
       return;
     }
 
     res.writeHead(200, { 'Content-Length': String(total) });
-    fs.createReadStream(filePath).pipe(res);
+    streamFile();
   });
 
   await new Promise<void>((resolve) => {

@@ -16,6 +16,7 @@ import {
   type AvatarClipsProgress,
   type BreezeDeployState,
   type BreezeStatus,
+  type EnvDoctorReport,
   type ProjectOutputsResponse,
   type SystemMetrics,
   buildStorageDownloadHref,
@@ -30,6 +31,7 @@ import {
   getBreezeCloudStatus,
   getBreezeDeployStatus,
   getBreezeStatus,
+  getEnvDoctorCheck,
   getHeyGenPreflight,
   getHeyGenStatus,
   getLatestDraft,
@@ -61,6 +63,7 @@ import {
   type CloudSynthSubmitParams,
 } from './components/BreezeCloudStudio.js';
 import { BreezeLocalDeployModal } from './components/BreezeLocalDeployModal.js';
+import { EnvDoctorModal } from './components/EnvDoctorModal.js';
 import { DesktopTitlebar } from './components/DesktopTitlebar.js';
 import { HeyGenDrawer } from './components/HeyGenDrawer.js';
 import {
@@ -456,6 +459,8 @@ export const App: React.FC = () => {
   const [heygenConfigVersion, setHeygenConfigVersion] = useState(0);
   const [breezeCloudOpen, setBreezeCloudOpen] = useState(false);
   const [breezeDeployOpen, setBreezeDeployOpen] = useState(false);
+  const [envDoctorOpen, setEnvDoctorOpen] = useState(false);
+  const [envDoctorReport, setEnvDoctorReport] = useState<EnvDoctorReport | null>(null);
   const [perfExpanded, setPerfExpanded] = useState(false);
   const [prepExpanded, setPrepExpanded] = useState(false);
   const [showEnVocalTags, setShowEnVocalTags] = useState(false);
@@ -805,12 +810,28 @@ export const App: React.FC = () => {
   }, [projectId]);
 
   useEffect(() => {
+    void getEnvDoctorCheck()
+      .then(setEnvDoctorReport)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     const pollBreeze = () => {
+      if (document.visibilityState === 'hidden') return;
       void refreshBreeze();
     };
     pollBreeze();
     const timer = setInterval(pollBreeze, 4000);
-    return () => clearInterval(timer);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshBreeze();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, []);
 
   // Zero-latency SSE telemetry subscription (800ms push, instant initial frame)
@@ -1546,14 +1567,25 @@ export const App: React.FC = () => {
       updatedAt: startedAt,
     });
 
+    if (avatarTimerRef.current !== null) {
+      window.clearInterval(avatarTimerRef.current);
+      avatarTimerRef.current = null;
+    }
+    if (avatarPollRef.current !== null) {
+      window.clearInterval(avatarPollRef.current);
+      avatarPollRef.current = null;
+    }
+
     avatarTimerRef.current = window.setInterval(() => {
       setAvatarElapsedSec((Date.now() - startedAt) / 1000);
     }, 200);
 
     avatarPollRef.current = window.setInterval(() => {
-      void getAvatarClipsProgress(requestId).then((prog) => {
-        if (prog) setAvatarGenProgress(prog);
-      });
+      void getAvatarClipsProgress(requestId)
+        .then((prog) => {
+          if (prog) setAvatarGenProgress(prog);
+        })
+        .catch(() => {});
     }, 800);
 
     try {
@@ -2110,6 +2142,32 @@ export const App: React.FC = () => {
             <span className="header-divider" aria-hidden="true" />
 
             <div className="header-actions">
+              <button
+                type="button"
+                className="btn-glass btn-sm"
+                onClick={() => setEnvDoctorOpen(true)}
+                title="检测本机 Node、FFmpeg、运行目录与安全密钥，支持一键安装修复"
+                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}
+              >
+                <span
+                  aria-hidden="true"
+                  style={{
+                    width: '7px',
+                    height: '7px',
+                    borderRadius: '999px',
+                    background:
+                      envDoctorReport?.overall === 'fail'
+                        ? '#ef4444'
+                        : envDoctorReport?.overall === 'warn'
+                          ? '#f59e0b'
+                          : '#10b981',
+                  }}
+                />
+                {envDoctorReport && envDoctorReport.failCount > 0
+                  ? `环境异常 (${envDoctorReport.failCount})`
+                  : '环境体检'}
+              </button>
+
               <button
                 type="button"
                 className="btn-glass btn-sm"
@@ -4306,6 +4364,13 @@ export const App: React.FC = () => {
           void refreshBreeze();
           void handleBreezeAction('start');
         }}
+      />
+
+      <EnvDoctorModal
+        open={envDoctorOpen}
+        initialReport={envDoctorReport}
+        onClose={() => setEnvDoctorOpen(false)}
+        onReportUpdated={setEnvDoctorReport}
       />
 
       <OutputsDrawer

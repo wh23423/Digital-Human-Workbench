@@ -19,6 +19,13 @@ import type {
 } from '@dh/shared';
 import { config } from '../config.js';
 import { db } from '../db.js';
+import {
+  decryptSecret,
+  encryptSecret,
+  validateProviderBaseUrlStrict,
+} from '../security.js';
+
+const BREEZE_ALLOWED_HOSTS = ['api.breeze.blue'] as const;
 
 const PROVIDER_ID = 'breeze-cloud';
 const DEFAULT_BASE_URL = 'https://api.breeze.blue';
@@ -165,25 +172,18 @@ export function validateBreezeCloudBaseUrl(rawUrl: string): string {
       },
     );
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new BreezeCloudApiError(`无效的 Breeze API Base URL：${trimmed}`, {
+  const res = validateProviderBaseUrlStrict(trimmed, {
+    allowedHosts: BREEZE_ALLOWED_HOSTS,
+    allowCustom: config.allowCustomProviderUrls,
+    providerName: 'Breeze Cloud',
+  });
+  if (!res.ok) {
+    throw new BreezeCloudApiError(res.message, {
       statusCode: 400,
       code: 'invalid_base_url',
     });
   }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new BreezeCloudApiError(
-      `Breeze API Base URL 必须使用 http:// 或 https://（当前：${parsed.protocol}）`,
-      {
-        statusCode: 400,
-        code: 'invalid_base_url',
-      },
-    );
-  }
-  return trimmed.replace(/\/+$/, '').replace(/\/v1$/i, '');
+  return res.normalized.replace(/\/v1$/i, '');
 }
 
 function getEffectiveBreezeCloudConfig(): EffectiveBreezeCloudConfig {
@@ -191,7 +191,7 @@ function getEffectiveBreezeCloudConfig(): EffectiveBreezeCloudConfig {
     .prepare('SELECT * FROM provider_configs WHERE provider = ?')
     .get(PROVIDER_ID) as ProviderConfigRow | undefined;
 
-  const dbKey = row?.api_key?.trim() || '';
+  const dbKey = decryptSecret(row?.api_key, config.secretMasterKey);
   const envKey = config.breezeApiKey.trim();
   const apiKey = dbKey || envKey;
   const source: 'database' | 'env' | 'none' = dbKey
@@ -247,7 +247,10 @@ export function saveBreezeCloudConfig(input: {
   const nextApiKey =
     input.apiKey !== undefined
       ? validateBreezeCloudApiKey(input.apiKey)
-      : existing?.api_key?.trim() || '';
+      : decryptSecret(existing?.api_key, config.secretMasterKey);
+  const encryptedApiKey = nextApiKey
+    ? encryptSecret(nextApiKey, config.secretMasterKey)
+    : '';
 
   const nextBaseUrl =
     input.baseUrl !== undefined
@@ -278,7 +281,7 @@ export function saveBreezeCloudConfig(input: {
       default_model = excluded.default_model,
       default_resolution = excluded.default_resolution,
       updated_at = excluded.updated_at`,
-  ).run(PROVIDER_ID, nextApiKey, nextBaseUrl, nextModel, nextVoiceId, now);
+  ).run(PROVIDER_ID, encryptedApiKey, nextBaseUrl, nextModel, nextVoiceId, now);
 
   invalidateBreezeCloudVoiceCache();
   return getBreezeCloudConfig();

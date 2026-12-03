@@ -15,11 +15,15 @@ use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::platform::windows::WindowExtWindows;
 use tao::window::{Icon, WindowBuilder};
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE,
     DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use wry::{WebContext, WebViewBuilder};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -325,6 +329,87 @@ fn log_line(log_path: &Path, msg: &str) {
     }
 }
 
+fn normalize_proxy_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("socks://") || lower.starts_with("socks5://") || lower.starts_with("socks4://") {
+        return None;
+    }
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(trimmed.to_string());
+    }
+    Some(format!("http://{trimmed}"))
+}
+
+/// Detect active Windows system proxy from HKCU Internet Settings.
+/// Returns (http_proxy, https_proxy) when ProxyEnable == 1.
+fn detect_windows_system_proxy() -> Option<(Option<String>, Option<String>)> {
+    let output = Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut enabled = false;
+    let mut server_raw: Option<String> = None;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("ProxyEnable") {
+            let parts: Vec<&str> = trimmed.split_whitespace().collect();
+            if let Some(val) = parts.last() {
+                enabled = *val == "0x1" || *val == "1";
+            }
+        } else if trimmed.starts_with("ProxyServer") {
+            // Format: ProxyServer    REG_SZ    127.0.0.1:7890
+            if let Some(pos) = trimmed.find("REG_SZ") {
+                let val = trimmed[pos + "REG_SZ".len()..].trim();
+                if !val.is_empty() {
+                    server_raw = Some(val.to_string());
+                }
+            }
+        }
+    }
+
+    if !enabled {
+        return None;
+    }
+    let raw = server_raw?;
+    if raw.contains('=') {
+        let mut http_p: Option<String> = None;
+        let mut https_p: Option<String> = None;
+        for segment in raw.split(';') {
+            let seg = segment.trim();
+            if let Some((scheme, addr)) = seg.split_once('=') {
+                match scheme.trim().to_ascii_lowercase().as_str() {
+                    "http" => http_p = normalize_proxy_url(addr),
+                    "https" => https_p = normalize_proxy_url(addr),
+                    _ => {}
+                }
+            }
+        }
+        if https_p.is_none() {
+            https_p = http_p.clone();
+        }
+        if http_p.is_none() && https_p.is_none() {
+            return None;
+        }
+        Some((http_p, https_p))
+    } else {
+        let url = normalize_proxy_url(&raw)?;
+        Some((Some(url.clone()), Some(url)))
+    }
+}
+
 fn spawn_hidden_node(
     repo_root: &Path,
     runtime_root: &Path,
@@ -342,16 +427,74 @@ fn spawn_hidden_node(
         .ok()?;
     let stderr_file = stdout_file.try_clone().ok()?;
     let node_exe = resolve_node_exe(repo_root);
-
-    Command::new(node_exe)
-        .arg(script_path)
+    let mut cmd = Command::new(node_exe);
+    cmd.arg(script_path)
         .current_dir(repo_root)
         .env("RUNTIME_ROOT", runtime_root)
+        .env("NODE_USE_ENV_PROXY", "1")
         .stdout(Stdio::from(stdout_file))
         .stderr(Stdio::from(stderr_file))
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .ok()
+        .creation_flags(CREATE_NO_WINDOW);
+
+    // Ensure local loopback traffic never goes through proxy
+    let existing_no_proxy = env::var("NO_PROXY")
+        .or_else(|_| env::var("no_proxy"))
+        .unwrap_or_default();
+    let local_bypass = "127.0.0.1,localhost,::1";
+    let no_proxy = if existing_no_proxy.trim().is_empty() {
+        local_bypass.to_string()
+    } else if existing_no_proxy.contains("127.0.0.1") {
+        existing_no_proxy
+    } else {
+        format!("{local_bypass},{existing_no_proxy}")
+    };
+    cmd.env("NO_PROXY", &no_proxy);
+
+    // Inherit explicit proxy env vars if already set; otherwise read Windows system proxy
+    let has_env_proxy = env::var("HTTPS_PROXY")
+        .or_else(|_| env::var("https_proxy"))
+        .or_else(|_| env::var("HTTP_PROXY"))
+        .or_else(|_| env::var("http_proxy"))
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false);
+    if !has_env_proxy {
+        if let Some((http_p, https_p)) = detect_windows_system_proxy() {
+            if let Some(ref p) = http_p {
+                cmd.env("HTTP_PROXY", p);
+            }
+            if let Some(ref p) = https_p {
+                cmd.env("HTTPS_PROXY", p);
+            }
+            log_line(
+                log_path,
+                &format!(
+                    "[launcher] Using Windows system proxy: http={:?}, https={:?}",
+                    http_p, https_p
+                ),
+            );
+        }
+    }
+
+    let ffmpeg_dir = repo_root.join("runtime-ffmpeg");
+    if ffmpeg_dir.is_dir() {
+        let ffmpeg_exe = ffmpeg_dir.join("ffmpeg.exe");
+        let ffprobe_exe = ffmpeg_dir.join("ffprobe.exe");
+        if ffmpeg_exe.exists() {
+            cmd.env("FFMPEG_PATH", &ffmpeg_exe);
+        }
+        if ffprobe_exe.exists() {
+            cmd.env("FFPROBE_PATH", &ffprobe_exe);
+        }
+        let existing_path = env::var("PATH").unwrap_or_default();
+        let new_path = if existing_path.is_empty() {
+            ffmpeg_dir.to_string_lossy().into_owned()
+        } else {
+            format!("{};{}", ffmpeg_dir.to_string_lossy(), existing_path)
+        };
+        cmd.env("PATH", new_path);
+    }
+
+    cmd.spawn().ok()
 }
 
 fn cleanup_children(children: &mut Vec<Child>) {
@@ -367,14 +510,31 @@ fn cleanup_children(children: &mut Vec<Child>) {
     children.clear();
 }
 
+fn to_wide_null(s: &str) -> Vec<u16> {
+    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+}
+
 fn open_external_url(url: &str) {
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
         return;
     }
-    let _ = Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn();
+    // Reject control characters and whitespace to avoid shell/protocol confusion
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return;
+    }
+    let op = to_wide_null("open");
+    let target = to_wide_null(trimmed);
+    unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 fn apply_win11_window_style(hwnd: isize) {

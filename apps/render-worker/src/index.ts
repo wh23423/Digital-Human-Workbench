@@ -1,5 +1,8 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { bundle } from '@remotion/bundler';
 import { makeCancelSignal, renderMedia, selectComposition } from '@remotion/renderer';
@@ -20,12 +23,31 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../../');
 dotenv.config({ path: path.join(repoRoot, '.env') });
 
-const runtimeRoot = process.env.RUNTIME_ROOT || 'E:/DigitalHumanRuntime';
+const runtimeRoot = process.env.RUNTIME_ROOT || path.join(repoRoot, 'runtime');
+const dataDir = process.env.DATA_DIR || path.join(runtimeRoot, 'data');
 const tempDir = process.env.TEMP_DIR || path.join(runtimeRoot, 'temp');
 const bundlesDir = process.env.BUNDLES_DIR || path.join(runtimeRoot, 'bundles');
 const browsersDir = process.env.BROWSERS_DIR || path.join(runtimeRoot, 'browsers');
 const apiBase = process.env.PUBLIC_API_BASE || 'http://127.0.0.1:3001';
-const workerToken = process.env.WORKER_TOKEN || 'local-dev-worker-token';
+
+function resolveWorkerToken(): string {
+  const envTok = process.env.WORKER_TOKEN?.trim() || '';
+  if (envTok && envTok !== 'local-dev-worker-token') return envTok;
+  const secretsPath = path.join(dataDir, '.secrets.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(secretsPath, 'utf8')) as {
+      workerToken?: string;
+    };
+    if (typeof parsed.workerToken === 'string' && parsed.workerToken.trim()) {
+      return parsed.workerToken.trim();
+    }
+  } catch {
+    // fallback empty until API creates secrets
+  }
+  return '';
+}
+
+const workerToken = resolveWorkerToken();
 const workerId = process.env.WORKER_ID || 'local-win-worker-1';
 const pollMs = Number(process.env.WORKER_POLL_MS || 2000);
 const forceRebundle = process.env.FORCE_REBUNDLE === 'true';
@@ -138,12 +160,20 @@ async function processJob(
       const fileName = `${assetId}${extFromMime(info.mimeType)}`;
       const localPath = path.join(jobTempDir, fileName);
 
-      const resp = await fetch(info.url);
-      if (!resp.ok) {
+      const resp = await fetch(info.url, { signal: AbortSignal.timeout(120_000) });
+      if (!resp.ok || !resp.body) {
         throw new Error(`Failed to download asset ${assetId}: HTTP ${resp.status}`);
       }
-      const buf = Buffer.from(await resp.arrayBuffer());
-      fs.writeFileSync(localPath, buf);
+      const hash = crypto.createHash('sha256');
+      const writeStream = fs.createWriteStream(localPath);
+      const nodeBody = Readable.fromWeb(resp.body as unknown as import('node:stream/web').ReadableStream);
+      nodeBody.on('data', (chunk: Buffer) => hash.update(chunk));
+      await pipeline(nodeBody, writeStream);
+
+      const actualSha = hash.digest('hex');
+      if (info.sha256 && actualSha.toLowerCase() !== info.sha256.toLowerCase()) {
+        throw new Error(`Asset ${assetId} SHA-256 mismatch (expected=${info.sha256}, actual=${actualSha})`);
+      }
 
       localAssetUrls[assetId] = {
         url: `${assetServer.baseUrl}/${encodeURIComponent(fileName)}`,
@@ -219,12 +249,17 @@ async function processJob(
       }
     }
 
-    const mp4Bytes = fs.readFileSync(outMp4);
+    const outStat = fs.statSync(outMp4);
+    const outStream = fs.createReadStream(outMp4);
     const uploadResp = await fetch(uploadUrl, {
       method: 'PUT',
-      headers: { 'Content-Type': 'video/mp4' },
-      body: mp4Bytes,
-    });
+      headers: {
+        'Content-Type': 'video/mp4',
+        'Content-Length': String(outStat.size),
+      },
+      body: Readable.toWeb(outStream) as unknown as RequestInit['body'],
+      duplex: 'half',
+    } as RequestInit);
     if (!uploadResp.ok) {
       throw new Error(`Upload failed: HTTP ${uploadResp.status}`);
     }

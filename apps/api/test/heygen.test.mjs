@@ -669,6 +669,8 @@ before(async () => {
   mockBaseUrl = mock.baseUrl;
 
   process.env.RUNTIME_ROOT = path.join(tempRoot, 'runtime');
+  process.env.DISABLE_LOCAL_AUTH = 'true';
+  process.env.ALLOW_CUSTOM_PROVIDER_URLS = 'true';
   process.env.STORAGE_DIR = path.join(tempRoot, 'storage');
   process.env.DATA_DIR = path.join(tempRoot, 'data');
   process.env.TEMP_DIR = path.join(tempRoot, 'temp');
@@ -780,7 +782,8 @@ test('3. Save/update config persists in SQLite, masks key, and preserves key on 
     .prepare("SELECT * FROM provider_configs WHERE provider = 'heygen'")
     .get();
   assert.ok(dbRow);
-  assert.equal(dbRow.api_key, secretKey);
+  assert.ok(dbRow.api_key.startsWith('enc:v1:'), 'API key should be stored encrypted in SQLite');
+  assert.ok(!dbRow.api_key.includes(secretKey), 'Plaintext API key must not be stored in SQLite');
   assert.equal(dbRow.base_url, mockBaseUrl);
 
   // Update model & resolution without re-entering apiKey

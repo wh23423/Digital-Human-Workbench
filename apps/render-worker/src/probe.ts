@@ -1,8 +1,28 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '../../../');
+
+function resolveFfprobeBin(): string {
+  const exeName = process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe';
+  const candidates = [
+    process.env.FFPROBE_PATH?.trim() || '',
+    path.join(repoRoot, 'runtime-ffmpeg', exeName),
+    path.join(os.homedir(), '.local', 'bin', exeName),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    if (fs.existsSync(c)) return c;
+  }
+  return 'ffprobe';
+}
+
+const FFPROBE_BIN = resolveFfprobeBin();
 
 export interface VerifiedOutput {
   width: number;
@@ -22,7 +42,7 @@ export async function verifyRenderedMp4(filePath: string): Promise<VerifiedOutpu
     throw new Error('Rendered MP4 is empty');
   }
 
-  const { stdout } = await execFileAsync('ffprobe', [
+  const { stdout } = await execFileAsync(FFPROBE_BIN, [
     '-v',
     'quiet',
     '-print_format',

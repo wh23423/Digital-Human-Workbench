@@ -275,8 +275,19 @@ export function formatApiError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+function getLocalAuthToken(): string | null {
+  if (typeof window === 'undefined') return null;
+  const tok = (window as unknown as { __DHW_TOKEN__?: unknown }).__DHW_TOKEN__;
+  return typeof tok === 'string' && tok.trim() ? tok.trim() : null;
+}
+
 async function jsonFetch<T>(url: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(url, init);
+  const token = getLocalAuthToken();
+  const headers = new Headers(init?.headers);
+  if (token && !headers.has('X-Workbench-Token') && !headers.has('Authorization')) {
+    headers.set('X-Workbench-Token', token);
+  }
+  const resp = await fetch(url, { ...init, headers });
   const rawText = await resp.text();
   let data: Record<string, unknown> | null = null;
   if (rawText) {
@@ -315,6 +326,56 @@ export async function getSystemMetrics() {
   return jsonFetch<SystemMetrics>('/api/system/metrics');
 }
 
+export type EnvCheckStatus = 'pass' | 'warn' | 'fail';
+export type EnvRepairAction =
+  | 'all'
+  | 'runtime-dirs'
+  | 'secrets'
+  | 'ffmpeg'
+  | 'chromium';
+
+export interface EnvCheckItem {
+  key: string;
+  label: string;
+  status: EnvCheckStatus;
+  current: string;
+  required: string;
+  detail: string;
+  repairable: boolean;
+  repairAction?: Exclude<EnvRepairAction, 'all'>;
+}
+
+export interface EnvDoctorReport {
+  overall: EnvCheckStatus;
+  passCount: number;
+  warnCount: number;
+  failCount: number;
+  checkedAt: string;
+  appVersion: string;
+  platform: string;
+  runtimeRoot: string;
+  items: EnvCheckItem[];
+}
+
+export interface EnvRepairResult {
+  ok: boolean;
+  action: EnvRepairAction;
+  logs: string[];
+  report: EnvDoctorReport;
+}
+
+export async function getEnvDoctorCheck() {
+  return jsonFetch<EnvDoctorReport>('/api/system/env-check');
+}
+
+export async function runEnvDoctorRepair(action: EnvRepairAction = 'all') {
+  return jsonFetch<EnvRepairResult>('/api/system/env-repair', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action }),
+  });
+}
+
 export function subscribeSystemMetricsStream(
   onData: (metrics: SystemMetrics) => void,
   onModeChange?: (mode: 'sse' | 'poll') => void,
@@ -339,7 +400,11 @@ export function subscribeSystemMetricsStream(
 
   if (typeof EventSource !== 'undefined') {
     try {
-      es = new EventSource('/api/system/metrics/stream');
+      const token = getLocalAuthToken();
+      const streamUrl = token
+        ? `/api/system/metrics/stream?token=${encodeURIComponent(token)}`
+        : '/api/system/metrics/stream';
+      es = new EventSource(streamUrl);
       es.onopen = () => {
         if (!closed) onModeChange?.('sse');
         if (pollTimer !== null) {
@@ -860,8 +925,12 @@ export async function deleteAvatarProfile(profileId: string) {
 export async function getAvatarClipsProgress(
   requestId: string,
 ): Promise<AvatarClipsProgress | null> {
+  const token = getLocalAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['X-Workbench-Token'] = token;
   const res = await fetch(
     `/api/avatar-clips/progress/${encodeURIComponent(requestId)}`,
+    { headers },
   );
   if (!res.ok) return null;
   return (await res.json()) as AvatarClipsProgress;

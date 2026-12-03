@@ -9,7 +9,29 @@
  *   WORKBENCH_MCP_URL=http://127.0.0.1:3001/mcp node scripts/mcp-stdio-bridge.mjs
  */
 
+import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
+import { fileURLToPath } from 'node:url';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const repoRoot = path.resolve(__dirname, '..');
+
+function resolveAuthToken() {
+  if (process.env.WORKBENCH_AUTH_TOKEN?.trim()) return process.env.WORKBENCH_AUTH_TOKEN.trim();
+  if (process.env.API_AUTH_TOKEN?.trim()) return process.env.API_AUTH_TOKEN.trim();
+  const runtimeRoot = process.env.RUNTIME_ROOT || path.join(repoRoot, 'runtime');
+  const secretsPath = path.join(runtimeRoot, 'data', '.secrets.json');
+  try {
+    const parsed = JSON.parse(fs.readFileSync(secretsPath, 'utf8'));
+    if (typeof parsed?.apiAuthToken === 'string') return parsed.apiAuthToken.trim();
+  } catch {
+    // ignore
+  }
+  return '';
+}
+
+const authToken = resolveAuthToken();
 
 const endpointUrl = (
   process.env.WORKBENCH_MCP_URL ||
@@ -51,6 +73,9 @@ rl.on('line', (line) => {
       'Content-Type': 'application/json',
       Accept: 'application/json, text/event-stream',
     };
+    if (authToken) {
+      headers.Authorization = `Bearer ${authToken}`;
+    }
     if (sessionId) {
       headers['Mcp-Session-Id'] = sessionId;
     }

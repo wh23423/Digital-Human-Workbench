@@ -41,12 +41,14 @@ export const MusicTrackSchema = z.object({
   volume: z.number().min(0).max(1).default(0.1),
 });
 
+export const MAX_TIMELINE_FRAMES = 30 * 60 * 60; // 1 hour @ 30fps
+
 export const TimelineSchema = z.object({
   schemaVersion: z.literal(1),
   templateId: z.literal('vertical-explainer'),
   templateVersion: z.string().min(1).default('1.0.0'),
   canvas: CanvasSchema,
-  durationInFrames: z.number().int().positive(),
+  durationInFrames: z.number().int().positive().max(MAX_TIMELINE_FRAMES),
   narration: NarrationTrackSchema,
   clips: z.array(ClipSchema).min(1),
   captions: z.array(CaptionSchema).default([]),
@@ -90,12 +92,33 @@ export function validateTimelineWithAssets(
   const narrationAsset = assetsById.get(timeline.narration.assetId);
   if (!narrationAsset || narrationAsset.status !== 'ready') {
     errors.push(`Narration asset not found or not ready: ${timeline.narration.assetId}`);
+  } else if (
+    !narrationAsset.mimeType.startsWith('audio/') &&
+    !narrationAsset.mimeType.startsWith('video/')
+  ) {
+    errors.push(
+      `Narration asset (${timeline.narration.assetId}) has unsupported mimeType: ${narrationAsset.mimeType}`,
+    );
+  }
+  if (timeline.narration.startFrame >= timeline.durationInFrames) {
+    errors.push(
+      `narration.startFrame (${timeline.narration.startFrame}) must be less than durationInFrames (${timeline.durationInFrames})`,
+    );
   }
 
   if (timeline.music) {
     const musicAsset = assetsById.get(timeline.music.assetId);
     if (!musicAsset || musicAsset.status !== 'ready') {
       errors.push(`Music asset not found or not ready: ${timeline.music.assetId}`);
+    } else if (!musicAsset.mimeType.startsWith('audio/')) {
+      errors.push(
+        `Music asset (${timeline.music.assetId}) must be audio/*, got: ${musicAsset.mimeType}`,
+      );
+    }
+    if (timeline.music.startFrame >= timeline.durationInFrames) {
+      errors.push(
+        `music.startFrame (${timeline.music.startFrame}) must be less than durationInFrames (${timeline.durationInFrames})`,
+      );
     }
   }
 
@@ -108,6 +131,23 @@ export function validateTimelineWithAssets(
     const asset = assetsById.get(clip.assetId);
     if (!asset || asset.status !== 'ready') {
       errors.push(`clips[${i}] asset not found or not ready: ${clip.assetId}`);
+      continue;
+    }
+
+    if (clip.kind === 'image' && !asset.mimeType.startsWith('image/')) {
+      errors.push(
+        `clips[${i}] kind is "image" but asset (${clip.assetId}) has mimeType ${asset.mimeType}`,
+      );
+      continue;
+    }
+    if (
+      (clip.kind === 'avatar' || clip.kind === 'broll') &&
+      !asset.mimeType.startsWith('video/') &&
+      !asset.mimeType.startsWith('image/')
+    ) {
+      errors.push(
+        `clips[${i}] kind is "${clip.kind}" but asset (${clip.assetId}) has incompatible mimeType ${asset.mimeType}`,
+      );
       continue;
     }
 
@@ -137,6 +177,14 @@ export function validateTimelineWithAssets(
     const cap = timeline.captions[i];
     if (cap.endFrame > timeline.durationInFrames) {
       errors.push(`captions[${i}] endFrame (${cap.endFrame}) exceeds durationInFrames (${timeline.durationInFrames})`);
+    }
+    if (i > 0) {
+      const prev = timeline.captions[i - 1];
+      if (cap.startFrame < prev.startFrame) {
+        warnings.push(`captions[${i}] starts before previous caption (${cap.startFrame} < ${prev.startFrame})`);
+      } else if (cap.startFrame < prev.endFrame) {
+        warnings.push(`captions[${i}] overlaps previous caption (${cap.startFrame} < ${prev.endFrame})`);
+      }
     }
   }
 

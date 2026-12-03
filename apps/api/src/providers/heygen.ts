@@ -14,6 +14,13 @@ import type {
 } from '@dh/shared';
 import { config } from '../config.js';
 import { db } from '../db.js';
+import {
+  decryptSecret,
+  encryptSecret,
+  validateProviderBaseUrlStrict,
+} from '../security.js';
+
+const HEYGEN_ALLOWED_HOSTS = ['api.heygen.com'] as const;
 
 const HEYGEN_PROVIDER_KEY = 'heygen';
 const HEYGEN_DIRECT_JOB_PROVIDER = 'heygen-direct';
@@ -125,24 +132,15 @@ export function validateHeyGenApiKey(rawKey: string): string {
 }
 
 export function validateHeyGenBaseUrl(rawUrl: string): string {
-  const trimmed = rawUrl.trim().replace(/\/+$/, '');
-  if (!trimmed) {
-    throw new HeyGenApiError(400, 'invalid_base_url', 'baseUrl cannot be empty');
+  const res = validateProviderBaseUrlStrict(rawUrl, {
+    allowedHosts: HEYGEN_ALLOWED_HOSTS,
+    allowCustom: config.allowCustomProviderUrls,
+    providerName: 'HeyGen',
+  });
+  if (!res.ok) {
+    throw new HeyGenApiError(400, 'invalid_base_url', res.message);
   }
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch {
-    throw new HeyGenApiError(400, 'invalid_base_url', 'Invalid baseUrl format');
-  }
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new HeyGenApiError(
-      400,
-      'invalid_base_url',
-      'baseUrl must use http: or https: protocol',
-    );
-  }
-  return trimmed;
+  return res.normalized;
 }
 
 function getEffectiveHeyGenConfig(): EffectiveHeyGenConfig {
@@ -150,7 +148,7 @@ function getEffectiveHeyGenConfig(): EffectiveHeyGenConfig {
     .prepare('SELECT * FROM provider_configs WHERE provider = ?')
     .get(HEYGEN_PROVIDER_KEY) as ProviderConfigRow | undefined;
 
-  const dbKey = row?.api_key ? row.api_key.trim() : '';
+  const dbKey = decryptSecret(row?.api_key, config.secretMasterKey);
   const envKey = config.heygenApiKey ? config.heygenApiKey.trim() : '';
   const apiKey = dbKey || envKey;
   const source: 'database' | 'env' | 'none' = dbKey
@@ -203,7 +201,7 @@ export function saveHeyGenConfig(input: {
     .get(HEYGEN_PROVIDER_KEY) as ProviderConfigRow | undefined;
   const eff = getEffectiveHeyGenConfig();
 
-  let nextDbApiKey = existingRow?.api_key?.trim() || '';
+  let nextDbApiKey = decryptSecret(existingRow?.api_key, config.secretMasterKey);
   if (input.apiKey !== undefined) {
     nextDbApiKey = validateHeyGenApiKey(input.apiKey);
   } else if (!eff.apiKey) {
@@ -213,6 +211,9 @@ export function saveHeyGenConfig(input: {
       'API Key is required for initial HeyGen configuration',
     );
   }
+  const encryptedApiKey = nextDbApiKey
+    ? encryptSecret(nextDbApiKey, config.secretMasterKey)
+    : '';
 
   let nextDbBaseUrl = existingRow?.base_url?.trim() || '';
   if (input.baseUrl !== undefined) {
@@ -243,7 +244,7 @@ export function saveHeyGenConfig(input: {
       updated_at = excluded.updated_at`,
   ).run(
     HEYGEN_PROVIDER_KEY,
-    nextDbApiKey,
+    encryptedApiKey,
     nextDbBaseUrl,
     nextModel,
     nextResolution,
@@ -623,11 +624,17 @@ async function fetchHeyGenV3Json(
       };
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    const cause =
+      err instanceof Error && err.cause && typeof err.cause === 'object'
+        ? (err.cause as { code?: string; message?: string })
+        : undefined;
+    const causeDetail = [cause?.code, cause?.message].filter(Boolean).join(': ');
+    const detail = causeDetail ? `${baseMsg} (${causeDetail})` : baseMsg;
     return {
       ok: false,
       status: 0,
-      networkError: msg,
+      networkError: `${detail}。请检查网络连接；如使用代理软件，请确认已开启系统代理（或 TUN 模式）后重启工作台重试。`,
     };
   }
 }

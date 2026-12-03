@@ -474,6 +474,8 @@ before(async () => {
     fs.mkdirSync(path.join(tempRoot, sub), { recursive: true });
   }
   process.env.RUNTIME_ROOT = path.join(tempRoot, 'runtime');
+  process.env.DISABLE_LOCAL_AUTH = 'true';
+  process.env.ALLOW_CUSTOM_PROVIDER_URLS = 'true';
   process.env.STORAGE_DIR = path.join(tempRoot, 'storage');
   process.env.DATA_DIR = path.join(tempRoot, 'data');
   process.env.TEMP_DIR = path.join(tempRoot, 'temp');

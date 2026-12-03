@@ -1,9 +1,40 @@
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { promisify } from 'node:util';
+import { config } from './config.js';
 
 const execFileAsync = promisify(execFile);
+
+function resolveMediaBinary(tool: 'ffmpeg' | 'ffprobe'): string {
+  const exeName = process.platform === 'win32' ? `${tool}.exe` : tool;
+  const envKey = tool === 'ffmpeg' ? 'FFMPEG_PATH' : 'FFPROBE_PATH';
+  const envVal = process.env[envKey]?.trim();
+  const candidates = [
+    envVal || '',
+    path.join(config.repoRoot, 'runtime-ffmpeg', exeName),
+    path.join(config.runtimeRoot, 'ffmpeg', exeName),
+    path.join(os.homedir(), '.local', 'bin', exeName),
+  ].filter(Boolean);
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) {
+      const binDir = path.dirname(candidate);
+      const sep = process.platform === 'win32' ? ';' : ':';
+      const curPath = process.env.PATH || '';
+      if (!curPath.toLowerCase().includes(binDir.toLowerCase())) {
+        process.env.PATH = curPath ? `${binDir}${sep}${curPath}` : binDir;
+      }
+      return candidate;
+    }
+  }
+  return tool;
+}
+
+export const FFMPEG_BIN = resolveMediaBinary('ffmpeg');
+export const FFPROBE_BIN = resolveMediaBinary('ffprobe');
 
 export interface MediaProbeResult {
   width: number | null;
@@ -44,15 +75,26 @@ export async function probeMedia(filePath: string): Promise<MediaProbeResult> {
   const stat = fs.statSync(filePath);
   const sha256 = await computeFileSha256(filePath);
 
-  const { stdout } = await execFileAsync('ffprobe', [
-    '-v',
-    'quiet',
-    '-print_format',
-    'json',
-    '-show_format',
-    '-show_streams',
-    filePath,
-  ]);
+  let stdout: string;
+  try {
+    ({ stdout } = await execFileAsync(FFPROBE_BIN, [
+      '-v',
+      'quiet',
+      '-print_format',
+      'json',
+      '-show_format',
+      '-show_streams',
+      filePath,
+    ]));
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      throw new Error(
+        `未找到 ffprobe 可执行文件（已检查内置目录 runtime-ffmpeg 与系统 PATH）。请使用最新完整便携包或安装 FFmpeg。`,
+      );
+    }
+    throw err;
+  }
 
   const parsed = JSON.parse(stdout) as {
     format?: { duration?: string };
@@ -120,7 +162,7 @@ export async function sliceAudio(
     '1',
     outputPath,
   );
-  await execFileAsync('ffmpeg', args);
+  await execFileAsync(FFMPEG_BIN, args);
 }
 
 export async function normalizeAvatarVideo(
@@ -173,7 +215,7 @@ export async function normalizeAvatarVideo(
       args.push('-an');
     }
     args.push(tmpPath);
-    await execFileAsync('ffmpeg', args);
+    await execFileAsync(FFMPEG_BIN, args);
     if (fs.existsSync(tmpPath) && fs.statSync(tmpPath).size > 0) {
       fs.renameSync(tmpPath, filePath);
     }
@@ -198,7 +240,7 @@ export async function generateLocalAvatarClip(options: {
   const totalFrames = Math.max(15, Math.ceil(durationSec * 30));
 
   if (options.isVideoPortrait) {
-    await execFileAsync('ffmpeg', [
+    await execFileAsync(FFMPEG_BIN, [
       '-y',
       '-stream_loop',
       '-1',
@@ -221,7 +263,7 @@ export async function generateLocalAvatarClip(options: {
   }
 
   // Image portrait -> subtle zoom/breathing motion 1080x1920 30fps silent H.264 MP4
-  await execFileAsync('ffmpeg', [
+  await execFileAsync(FFMPEG_BIN, [
     '-y',
     '-loop',
     '1',

@@ -19,8 +19,13 @@ import {
 } from '@dh/shared';
 import { config } from '../config.js';
 import { db } from '../db.js';
-import { probeMedia } from '../media.js';
+import { FFMPEG_BIN, probeMedia } from '../media.js';
 import { getSystemMetrics, subscribeSystemMetrics } from '../metrics.js';
+import {
+  type EnvRepairAction,
+  runEnvDoctorCheck,
+  runEnvDoctorRepair,
+} from '../env-doctor.js';
 import { generateDraftTimeline } from '../providers/agent.js';
 import {
   findAvatarProfileByPrimaryAsset,
@@ -335,6 +340,27 @@ interface NarrationProgressState {
   updatedAt: number;
 }
 
+const MAX_PROGRESS_ENTRIES = 200;
+const PROGRESS_STALE_MS = 30 * 60 * 1000;
+const MAX_METRICS_SSE_CLIENTS = 20;
+let activeMetricsSseClients = 0;
+
+function pruneProgressMap<T extends { updatedAt: number }>(map: Map<string, T>): void {
+  const now = Date.now();
+  for (const [k, v] of map.entries()) {
+    if (now - v.updatedAt > PROGRESS_STALE_MS) {
+      map.delete(k);
+    }
+  }
+  if (map.size > MAX_PROGRESS_ENTRIES) {
+    const oldest = [...map.entries()].sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+    const excess = oldest.length - MAX_PROGRESS_ENTRIES;
+    for (let i = 0; i < excess; i++) {
+      map.delete(oldest[i][0]);
+    }
+  }
+}
+
 const narrationProgressMap = new Map<string, NarrationProgressState>();
 
 function updateNarrationProgress(
@@ -345,6 +371,7 @@ function updateNarrationProgress(
   status: 'running' | 'completed' | 'failed' = 'running',
 ): void {
   if (!requestId) return;
+  pruneProgressMap(narrationProgressMap);
   const now = Date.now();
   const prev = narrationProgressMap.get(requestId);
   const logs = prev ? [...prev.logs] : [];
@@ -401,6 +428,7 @@ function updateAvatarClipsProgress(
   },
 ): void {
   if (!requestId) return;
+  pruneProgressMap(avatarClipsProgressMap);
   const now = Date.now();
   const prev = avatarClipsProgressMap.get(requestId);
   const logs = prev ? [...prev.logs] : [];
@@ -440,7 +468,37 @@ workbenchRouter.get('/system/metrics', async (_req, res) => {
   res.json(await getSystemMetrics());
 });
 
+workbenchRouter.get('/system/env-check', async (_req, res) => {
+  const report = await runEnvDoctorCheck();
+  res.json(report);
+});
+
+const envRepairBodySchema = z.object({
+  action: z
+    .enum(['all', 'runtime-dirs', 'secrets', 'ffmpeg', 'chromium'])
+    .default('all'),
+});
+
+workbenchRouter.post('/system/env-repair', async (req, res) => {
+  const parsed = envRepairBodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      code: 'INVALID_REPAIR_ACTION',
+      error: 'Invalid repair action',
+      details: parsed.error.flatten(),
+    });
+    return;
+  }
+  const result = await runEnvDoctorRepair(parsed.data.action as EnvRepairAction);
+  res.json(result);
+});
+
 workbenchRouter.get('/system/metrics/stream', (req, res) => {
+  if (activeMetricsSseClients >= MAX_METRICS_SSE_CLIENTS) {
+    res.status(429).json({ error: 'Too many concurrent metrics SSE clients' });
+    return;
+  }
+  activeMetricsSseClients += 1;
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
   res.setHeader('Connection', 'keep-alive');
@@ -455,7 +513,11 @@ workbenchRouter.get('/system/metrics/stream', (req, res) => {
     res.write(': ping\n\n');
   }, 15_000);
 
+  let closed = false;
   req.on('close', () => {
+    if (closed) return;
+    closed = true;
+    activeMetricsSseClients = Math.max(0, activeMetricsSseClients - 1);
     clearInterval(keepAlive);
     unsubscribe();
     res.end();
@@ -543,8 +605,60 @@ workbenchRouter.get('/projects', (_req, res) => {
   res.json({ projects: rows });
 });
 
+const createProjectSchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1, '项目名称不能为空')
+    .max(120, '项目名称不能超过 120 个字符'),
+});
+
+const ASSET_KIND_VALUES = [
+  'portrait',
+  'avatar',
+  'broll',
+  'image',
+  'audio',
+  'music',
+  'narration',
+] as const;
+
+const createAssetSchema = z.object({
+  kind: z.enum(ASSET_KIND_VALUES).default('broll'),
+  name: z.string().trim().min(1).max(255).default('asset.bin'),
+  mimeType: z.string().trim().min(1).max(120).default('application/octet-stream'),
+});
+
+const ALLOWED_ASSET_EXTS = new Set([
+  '.mp4',
+  '.webm',
+  '.mov',
+  '.mkv',
+  '.wav',
+  '.mp3',
+  '.m4a',
+  '.ogg',
+  '.flac',
+  '.aac',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.bin',
+]);
+
 workbenchRouter.post('/projects', (req, res) => {
-  const name = String(req.body?.name || '').trim() || '新建数字人项目';
+  const parsed = createProjectSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      code: 'INVALID_PROJECT_NAME',
+      error: parsed.error.issues[0]?.message || 'Invalid project name',
+      details: parsed.error.flatten(),
+    });
+    return;
+  }
+  const name = parsed.data.name;
   const id = `proj_${crypto.randomUUID().slice(0, 8)}`;
   const now = new Date().toISOString();
   db.prepare('INSERT INTO projects (id, name, created_at) VALUES (?, ?, ?)').run(
@@ -577,10 +691,21 @@ workbenchRouter.post('/video-projects/:projectId/assets', (req, res) => {
     return;
   }
 
-  const kind = (req.body?.kind || 'broll') as AssetKind;
-  const name = String(req.body?.name || 'asset.bin');
-  const mimeType = String(req.body?.mimeType || 'application/octet-stream');
-  const ext = path.extname(name) || '.bin';
+  const parsedAsset = createAssetSchema.safeParse(req.body ?? {});
+  if (!parsedAsset.success) {
+    res.status(400).json({
+      code: 'INVALID_ASSET_PAYLOAD',
+      error: parsedAsset.error.issues[0]?.message || 'Invalid asset payload',
+      details: parsedAsset.error.flatten(),
+    });
+    return;
+  }
+
+  const kind = parsedAsset.data.kind as AssetKind;
+  const name = parsedAsset.data.name;
+  const mimeType = parsedAsset.data.mimeType;
+  const rawExt = path.extname(name).toLowerCase();
+  const ext = ALLOWED_ASSET_EXTS.has(rawExt) ? rawExt : '.bin';
   const assetId = `ast_${crypto.randomUUID().slice(0, 12)}`;
   const storageKey = `projects/${projectId}/assets/${assetId}${ext}`;
   const now = new Date().toISOString();
@@ -608,16 +733,95 @@ workbenchRouter.delete('/video-projects/:projectId/assets/:assetId', (req, res) 
     return;
   }
 
-  const refProfile = db
+  const references: Array<{ type: string; id: string; name: string }> = [];
+
+  const profileRows = db
     .prepare(
-      `SELECT name FROM avatar_profiles
-       WHERE project_id = ? AND (primary_image_asset_id = ? OR voice_asset_id = ?)
+      `SELECT id, name, primary_image_asset_id, voice_asset_id, look_asset_ids_json
+       FROM avatar_profiles
+       WHERE project_id = ?`,
+    )
+    .all(projectId) as Array<{
+    id: string;
+    name: string;
+    primary_image_asset_id: string;
+    voice_asset_id: string | null;
+    look_asset_ids_json: string;
+  }>;
+  for (const p of profileRows) {
+    let looks: string[] = [];
+    try {
+      const parsed = JSON.parse(p.look_asset_ids_json || '[]');
+      if (Array.isArray(parsed)) looks = parsed.map(String);
+    } catch {
+      looks = [];
+    }
+    if (
+      p.primary_image_asset_id === assetId ||
+      p.voice_asset_id === assetId ||
+      looks.includes(assetId)
+    ) {
+      references.push({ type: 'avatar_profile', id: p.id, name: p.name });
+    }
+  }
+
+  const savedVoiceRows = db
+    .prepare(
+      `SELECT id, name FROM saved_voices
+       WHERE project_id = ? AND (ref_asset_id = ? OR audition_asset_id = ?)`,
+    )
+    .all(projectId, assetId, assetId) as Array<{ id: string; name: string }>;
+  for (const v of savedVoiceRows) {
+    references.push({ type: 'saved_voice', id: v.id, name: v.name });
+  }
+
+  const latestDraft = db
+    .prepare(
+      `SELECT id, revision, narration_asset_id, timeline_json
+       FROM drafts
+       WHERE project_id = ?
+       ORDER BY revision DESC
        LIMIT 1`,
     )
-    .get(projectId, assetId, assetId) as { name: string } | undefined;
-  if (refProfile) {
+    .get(projectId) as
+    | { id: string; revision: number; narration_asset_id: string | null; timeline_json: string }
+    | undefined;
+  if (
+    latestDraft &&
+    (latestDraft.narration_asset_id === assetId ||
+      latestDraft.timeline_json.includes(`"${assetId}"`))
+  ) {
+    references.push({
+      type: 'draft',
+      id: latestDraft.id,
+      name: `草稿 v${latestDraft.revision}`,
+    });
+  }
+
+  const activeJobs = db
+    .prepare(
+      `SELECT id, type, payload_json FROM jobs
+       WHERE project_id = ? AND status IN ('queued', 'running')`,
+    )
+    .all(projectId) as Array<{ id: string; type: string; payload_json: string | null }>;
+  for (const j of activeJobs) {
+    if (j.payload_json && j.payload_json.includes(`"${assetId}"`)) {
+      references.push({ type: 'job', id: j.id, name: `进行中任务 ${j.id}` });
+    }
+  }
+
+  if (references.length > 0) {
+    const first = references[0];
+    const labelMap: Record<string, string> = {
+      avatar_profile: '数字人形象',
+      saved_voice: '已保存音色',
+      draft: '当前草稿时间轴',
+      job: '进行中渲染任务',
+    };
     res.status(409).json({
-      error: `素材正被数字人形象「${refProfile.name}」引用，请先解除绑定或删除该形象后再删除素材。`,
+      code: 'ASSET_IN_USE',
+      error: `素材正被${labelMap[first.type] || first.type}「${first.name}」等 ${references.length} 处引用，请先解除引用后再删除。`,
+      details: { references },
     });
     return;
   }
@@ -1544,11 +1748,33 @@ workbenchRouter.post(
 workbenchRouter.post('/video-projects/:projectId/renders', (req, res) => {
   const { projectId } = req.params;
   const draftRevision = Number(req.body?.draftRevision);
+  if (!Number.isInteger(draftRevision) || draftRevision <= 0) {
+    res.status(400).json({
+      code: 'INVALID_DRAFT_REVISION',
+      error: 'draftRevision must be a positive integer',
+    });
+    return;
+  }
+  const idempotencyKey = req.header('Idempotency-Key') || null;
+  if (!idempotencyKey) {
+    const activeExisting = db
+      .prepare(
+        `SELECT * FROM jobs
+         WHERE project_id = ? AND type = 'render' AND draft_revision = ?
+           AND status IN ('queued', 'running')
+         ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(projectId, draftRevision) as Record<string, unknown> | undefined;
+    if (activeExisting) {
+      res.status(202).json({ job: mapJobRow(activeExisting), reused: true });
+      return;
+    }
+  }
   try {
     const result = submitRenderForDraft({
       projectId,
       draftRevision,
-      idempotencyKey: req.header('Idempotency-Key') || null,
+      idempotencyKey,
     });
     res.status(202).json(result);
   } catch (err) {
@@ -1698,7 +1924,7 @@ workbenchRouter.post('/video-projects/:projectId/demo-assets', async (req, res) 
       const absPath = resolveStoragePath(storageKey);
       fs.mkdirSync(path.dirname(absPath), { recursive: true });
 
-      await execFileAsync('ffmpeg', spec.ffmpegArgs(absPath));
+      await execFileAsync(FFMPEG_BIN, spec.ffmpegArgs(absPath));
       const probe = await probeMedia(absPath);
 
       db.prepare(

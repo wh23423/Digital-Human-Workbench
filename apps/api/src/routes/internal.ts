@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import express from 'express';
+import { z } from 'zod';
 import type {
   RenderAssetDownloadInfo,
   RenderClaimRequest,
@@ -11,10 +12,40 @@ import type {
 } from '@dh/shared';
 import { config } from '../config.js';
 import { db } from '../db.js';
+import { safeTokenEqual } from '../security.js';
 import { createDownloadUrl, createUploadUrl, resolveStoragePath } from '../storage.js';
 import { getProjectAssetsMap } from './workbench.js';
 
 export const internalRouter: express.Router = express.Router();
+
+const heartbeatBodySchema = z.object({
+  workerId: z.string().trim().min(1).max(128).optional(),
+  leaseToken: z.string().min(1),
+  stage: z.string().trim().min(1).max(64),
+  progress: z.number().finite().min(0).max(1),
+  refreshUrls: z.boolean().optional(),
+});
+
+const completeBodySchema = z.object({
+  workerId: z.string().trim().min(1).max(128).optional(),
+  leaseToken: z.string().min(1),
+  outputKey: z.string().min(1),
+  durationMs: z.number().finite().nonnegative(),
+  width: z.number().int().positive(),
+  height: z.number().int().positive(),
+  sizeBytes: z.number().int().nonnegative(),
+  videoCodec: z.string().trim().min(1).max(64),
+  audioCodec: z.string().trim().min(1).max(64),
+  sha256: z.string().trim().regex(/^[a-f0-9]{64}$/i).optional(),
+});
+
+const failBodySchema = z.object({
+  workerId: z.string().trim().min(1).max(128).optional(),
+  leaseToken: z.string().min(1),
+  errorCode: z.string().trim().min(1).max(128).optional(),
+  errorMessage: z.string().trim().max(4000).optional(),
+  retryable: z.boolean().optional(),
+});
 
 let lastWorkerPollAt = 0;
 
@@ -24,7 +55,7 @@ export function isWorkerOnline(): boolean {
 
 internalRouter.use((req, res, next) => {
   const token = req.header('X-Worker-Token');
-  if (!token || token !== config.workerToken) {
+  if (!safeTokenEqual(token, config.workerToken)) {
     res.status(401).json({ error: 'Unauthorized worker token' });
     return;
   }
@@ -140,6 +171,12 @@ internalRouter.post('/render-jobs/claim', (req, res) => {
     const outputKey = `projects/${projectId}/renders/${jobId}/attempt-${nextAttempt}.mp4`;
     const attemptId = `att_${crypto.randomUUID().slice(0, 12)}`;
 
+    const payload = JSON.parse(String(matched.payload_json)) as {
+      templateId: string;
+      templateVersion: string;
+      timeline: Timeline;
+    };
+
     db.prepare(
       `UPDATE jobs
        SET status = 'running', stage = 'downloading', progress = 0.05,
@@ -156,12 +193,6 @@ internalRouter.post('/render-jobs/claim', (req, res) => {
 
     db.exec('COMMIT');
 
-    const payload = JSON.parse(String(matched.payload_json)) as {
-      templateId: string;
-      templateVersion: string;
-      timeline: Timeline;
-    };
-
     res.json({
       jobId,
       projectId,
@@ -177,14 +208,26 @@ internalRouter.post('/render-jobs/claim', (req, res) => {
       outputKey,
     });
   } catch (err) {
-    db.exec('ROLLBACK');
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // transaction already committed or rolled back
+    }
     res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
   }
 });
 
 internalRouter.post('/render-jobs/:jobId/heartbeat', (req, res) => {
   const { jobId } = req.params;
-  const body = req.body as RenderHeartbeatRequest;
+  const parsed = heartbeatBodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Invalid heartbeat payload',
+      details: parsed.error.flatten(),
+    });
+    return;
+  }
+  const body = parsed.data as RenderHeartbeatRequest;
 
   const row = db
     .prepare('SELECT * FROM jobs WHERE id = ?')
@@ -226,7 +269,15 @@ internalRouter.post('/render-jobs/:jobId/heartbeat', (req, res) => {
 
 internalRouter.post('/render-jobs/:jobId/complete', (req, res) => {
   const { jobId } = req.params;
-  const body = req.body as RenderCompleteRequest;
+  const parsed = completeBodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Invalid complete payload',
+      details: parsed.error.flatten(),
+    });
+    return;
+  }
+  const body = parsed.data as RenderCompleteRequest & { sha256?: string };
   const nowIso = new Date().toISOString();
 
   const row = db
@@ -253,6 +304,24 @@ internalRouter.post('/render-jobs/:jobId/complete', (req, res) => {
   if (!fs.existsSync(absOutputPath)) {
     res.status(400).json({ error: 'Uploaded render output missing from storage' });
     return;
+  }
+
+  const diskStat = fs.statSync(absOutputPath);
+  if (diskStat.size !== body.sizeBytes) {
+    res.status(400).json({
+      error: `Uploaded render output size mismatch (disk=${diskStat.size}, reported=${body.sizeBytes})`,
+    });
+    return;
+  }
+  if (body.sha256) {
+    const actualSha = crypto
+      .createHash('sha256')
+      .update(fs.readFileSync(absOutputPath))
+      .digest('hex');
+    if (actualSha.toLowerCase() !== body.sha256.toLowerCase()) {
+      res.status(400).json({ error: 'Uploaded render output SHA-256 mismatch' });
+      return;
+    }
   }
 
   const resultJson = JSON.stringify({
@@ -283,7 +352,15 @@ internalRouter.post('/render-jobs/:jobId/complete', (req, res) => {
 
 internalRouter.post('/render-jobs/:jobId/fail', (req, res) => {
   const { jobId } = req.params;
-  const body = req.body as RenderFailRequest;
+  const parsed = failBodySchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({
+      error: 'Invalid fail payload',
+      details: parsed.error.flatten(),
+    });
+    return;
+  }
+  const body = parsed.data as RenderFailRequest;
   const nowIso = new Date().toISOString();
 
   const row = db

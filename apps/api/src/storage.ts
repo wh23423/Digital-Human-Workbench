@@ -8,6 +8,15 @@ interface SignedTokenPayload {
   op: 'upload' | 'download';
   key: string;
   exp: number;
+  jti?: string;
+}
+
+const consumedUploadJtis = new Map<string, number>();
+
+function pruneConsumedJtis(nowSec: number): void {
+  for (const [jti, exp] of consumedUploadJtis.entries()) {
+    if (exp < nowSec) consumedUploadJtis.delete(jti);
+  }
 }
 
 function base64UrlEncode(buf: Buffer | string): string {
@@ -32,6 +41,7 @@ export function signStorageToken(
     op,
     key: storageKey,
     exp: Math.floor(Date.now() / 1000) + expiresInSec,
+    ...(op === 'upload' ? { jti: crypto.randomUUID() } : {}),
   };
   const encoded = base64UrlEncode(JSON.stringify(payload));
   const sig = base64UrlEncode(
@@ -130,20 +140,46 @@ storageRouter.put('/upload/:token', (req, res) => {
     return;
   }
 
+  const nowSec = Math.floor(Date.now() / 1000);
+  pruneConsumedJtis(nowSec);
+  const tokenKey = payload.jti || req.params.token;
+  if (consumedUploadJtis.has(tokenKey)) {
+    res.status(409).json({
+      code: 'UPLOAD_TOKEN_REUSED',
+      error: 'Upload token has already been used',
+    });
+    return;
+  }
+
+  const maxBytes = config.maxUploadBytes;
+  const declaredLen = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+    res.status(413).json({
+      code: 'PAYLOAD_TOO_LARGE',
+      error: `Upload exceeds maximum allowed size (${maxBytes} bytes)`,
+    });
+    return;
+  }
+
+  // Reserve token immediately to prevent concurrent replay
+  consumedUploadJtis.set(tokenKey, payload.exp);
+
   const destPath = resolveStoragePath(payload.key);
   fs.mkdirSync(path.dirname(destPath), { recursive: true });
+  const tempPath = `${destPath}.${crypto.randomUUID().slice(0, 8)}.part`;
 
   const hash = crypto.createHash('sha256');
   let sizeBytes = 0;
   let aborted = false;
-  const writeStream = fs.createWriteStream(destPath);
+  const writeStream = fs.createWriteStream(tempPath);
 
   const cleanupPartial = () => {
+    if (aborted) return;
     aborted = true;
     writeStream.destroy();
     try {
-      if (fs.existsSync(destPath)) {
-        fs.rmSync(destPath, { force: true });
+      if (fs.existsSync(tempPath)) {
+        fs.rmSync(tempPath, { force: true });
       }
     } catch {
       // ignore cleanup errors
@@ -154,7 +190,20 @@ storageRouter.put('/upload/:token', (req, res) => {
   req.on('error', cleanupPartial);
 
   req.on('data', (chunk: Buffer) => {
+    if (aborted) return;
     sizeBytes += chunk.length;
+    if (sizeBytes > maxBytes) {
+      cleanupPartial();
+      req.unpipe(writeStream);
+      req.resume();
+      if (!res.headersSent) {
+        res.status(413).json({
+          code: 'PAYLOAD_TOO_LARGE',
+          error: `Upload exceeds maximum allowed size (${maxBytes} bytes)`,
+        });
+      }
+      return;
+    }
     hash.update(chunk);
   });
 
@@ -162,6 +211,15 @@ storageRouter.put('/upload/:token', (req, res) => {
 
   writeStream.on('finish', () => {
     if (aborted || res.headersSent) return;
+    try {
+      fs.renameSync(tempPath, destPath);
+    } catch (err) {
+      cleanupPartial();
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to finalize upload',
+      });
+      return;
+    }
     res.status(200).json({
       storageKey: payload.key,
       sizeBytes,
@@ -170,7 +228,8 @@ storageRouter.put('/upload/:token', (req, res) => {
   });
 
   writeStream.on('error', (err) => {
-    if (aborted || res.headersSent) return;
+    cleanupPartial();
+    if (res.headersSent) return;
     res.status(500).json({ error: err.message });
   });
 });
@@ -235,26 +294,54 @@ storageRouter.get('/download/:token', (req, res) => {
   );
   res.setHeader('Cache-Control', 'private, max-age=60');
 
+  const streamFile = (opts?: { start: number; end: number }) => {
+    const stream = opts ? fs.createReadStream(filePath, opts) : fs.createReadStream(filePath);
+    res.on('close', () => {
+      if (!stream.destroyed) stream.destroy();
+    });
+    stream.on('error', () => {
+      if (!res.headersSent) {
+        res.status(404).json({ error: 'Object unavailable' });
+      } else {
+        res.destroy();
+      }
+    });
+    stream.pipe(res);
+  };
+
   if (rangeHeader) {
-    const match = /bytes=(\d+)-(\d*)/.exec(rangeHeader);
-    if (!match) {
-      res.status(416).end();
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (!match || (!match[1] && !match[2]) || total === 0) {
+      res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
       return;
     }
-    const start = Number(match[1]);
-    const end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
-    if (start >= total || start > end) {
+    let start: number;
+    let end: number;
+    if (!match[1]) {
+      // Suffix byte range: bytes=-N
+      const suffixLen = Number(match[2]);
+      if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+        res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
+        return;
+      }
+      start = Math.max(0, total - suffixLen);
+      end = total - 1;
+    } else {
+      start = Number(match[1]);
+      end = match[2] ? Math.min(Number(match[2]), total - 1) : total - 1;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start >= total || start > end) {
       res.status(416).setHeader('Content-Range', `bytes */${total}`).end();
       return;
     }
     res.status(206);
     res.setHeader('Content-Range', `bytes ${start}-${end}/${total}`);
     res.setHeader('Content-Length', String(end - start + 1));
-    fs.createReadStream(filePath, { start, end }).pipe(res);
+    streamFile({ start, end });
     return;
   }
 
   res.status(200);
   res.setHeader('Content-Length', String(total));
-  fs.createReadStream(filePath).pipe(res);
+  streamFile();
 });

@@ -7,7 +7,8 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../../');
 dotenv.config({ path: path.join(repoRoot, '.env') });
 
-const browsersDir = process.env.BROWSERS_DIR || 'E:/DigitalHumanRuntime/browsers';
+const runtimeRoot = process.env.RUNTIME_ROOT || path.join(repoRoot, 'runtime');
+const browsersDir = process.env.BROWSERS_DIR || path.join(runtimeRoot, 'browsers');
 
 ensureBrowserOnEDrive(browsersDir)
   .then((exe) => {

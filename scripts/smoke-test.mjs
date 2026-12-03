@@ -9,7 +9,8 @@ const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '..');
 const apiBase = 'http://127.0.0.1:3001';
-const tempRoot = 'E:/DigitalHumanRuntime/temp';
+const runtimeRoot = process.env.RUNTIME_ROOT || path.join(repoRoot, 'runtime');
+const tempRoot = process.env.TEMP_DIR || path.join(runtimeRoot, 'temp');
 const inputDir = path.join(tempRoot, 'smoke-inputs');
 const outputMp4 = path.join(tempRoot, 'smoke-output.mp4');
 

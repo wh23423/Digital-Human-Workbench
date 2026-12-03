@@ -152,18 +152,55 @@ async function tryFalHeyGenAvatar(params: {
             error: 'fal-heygen completed without video.url',
           };
         }
-        const videoResp = await fetch(resJson.video.url);
-        if (!videoResp.ok) {
+        const videoResp = await fetch(resJson.video.url, {
+          signal: AbortSignal.timeout(120_000),
+        });
+        if (!videoResp.ok || !videoResp.body) {
           return {
             ok: false,
             providerJobId: requestId,
             error: `fal-heygen video download failed with HTTP ${videoResp.status}`,
           };
         }
-        fs.writeFileSync(
-          params.outputPath,
-          Buffer.from(await videoResp.arrayBuffer()),
-        );
+        const maxFalVideoBytes = 500 * 1024 * 1024;
+        const contentLength = Number(videoResp.headers.get('content-length'));
+        if (Number.isFinite(contentLength) && contentLength > maxFalVideoBytes) {
+          return {
+            ok: false,
+            providerJobId: requestId,
+            error: `fal-heygen video exceeds max size (${contentLength} bytes)`,
+          };
+        }
+        const reader = videoResp.body.getReader();
+        const ws = fs.createWriteStream(params.outputPath);
+        let downloaded = 0;
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value) {
+              downloaded += value.byteLength;
+              if (downloaded > maxFalVideoBytes) {
+                ws.destroy();
+                fs.rmSync(params.outputPath, { force: true });
+                return {
+                  ok: false,
+                  providerJobId: requestId,
+                  error: 'fal-heygen video download exceeded 500MB limit',
+                };
+              }
+              ws.write(Buffer.from(value));
+            }
+          }
+          await new Promise<void>((resolve, reject) => {
+            ws.end(() => resolve());
+            ws.on('error', reject);
+          });
+        } catch (dlErr) {
+          ws.destroy();
+          if (fs.existsSync(params.outputPath)) fs.rmSync(params.outputPath, { force: true });
+          throw dlErr;
+        }
         return { ok: true, providerJobId: requestId };
       }
       if (st.status === 'FAILED') {

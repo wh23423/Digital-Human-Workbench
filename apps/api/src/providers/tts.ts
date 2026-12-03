@@ -5,7 +5,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import type { BreezeCloudModelId, TimelineCaption } from '@dh/shared';
 import { config } from '../config.js';
-import { probeMedia } from '../media.js';
+import { FFMPEG_BIN, probeMedia } from '../media.js';
 import { resolveStoragePath } from '../storage.js';
 import {
   type BreezeCloudWordTimestamp,
@@ -198,7 +198,7 @@ async function postProcessWav(
   const tmpOut = `${outputPath}.pp.wav`;
   try {
     await execFileAsync(
-      'ffmpeg',
+      FFMPEG_BIN,
       [
         '-y',
         '-i',
@@ -339,33 +339,53 @@ async function concatSegmentsWithSilence(
     outputPath,
   );
 
-  await execFileAsync('ffmpeg', args, { timeout: 90_000 });
+  await execFileAsync(FFMPEG_BIN, args, { timeout: 90_000 });
 }
 
 async function synthesizeWithWindowsSapi(
   text: string,
   outputPath: string,
 ): Promise<boolean> {
+  const tmpTextPath = path.join(
+    config.tempDir,
+    `sapi_${crypto.randomUUID().slice(0, 12)}.txt`,
+  );
   try {
     const clean = stripVocalEventsForCaption(text);
-    const escapedText = clean.replace(/'/g, "''");
-    const escapedOut = outputPath.replace(/'/g, "''");
-    const psScript = `
-      Add-Type -AssemblyName System.Speech
-      $synth = New-Object System.Speech.Synthesis.SpeechSynthesizer
-      $synth.SetOutputToWaveFile('${escapedOut}')
-      $synth.Speak('${escapedText}')
-      $synth.Dispose()
-    `;
-    await execFileAsync('powershell', [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      psScript,
-    ]);
+    fs.writeFileSync(tmpTextPath, clean, 'utf8');
+    // Static script: user text is never interpolated into PowerShell source (prevents curly-quote injection)
+    const psScript = [
+      'Add-Type -AssemblyName System.Speech',
+      '$text = [System.IO.File]::ReadAllText($env:DHW_SAPI_TEXT_FILE, [System.Text.Encoding]::UTF8)',
+      '$synth = New-Object System.Speech.Synthesis.SpeechSynthesizer',
+      'try {',
+      '  $synth.SetOutputToWaveFile($env:DHW_SAPI_OUT_FILE)',
+      '  $synth.Speak($text)',
+      '} finally {',
+      '  $synth.Dispose()',
+      '}',
+    ].join('\n');
+    await execFileAsync(
+      'powershell',
+      ['-NoProfile', '-NonInteractive', '-Command', psScript],
+      {
+        timeout: 60_000,
+        env: {
+          ...process.env,
+          DHW_SAPI_TEXT_FILE: tmpTextPath,
+          DHW_SAPI_OUT_FILE: outputPath,
+        },
+      },
+    );
     return fs.existsSync(outputPath) && fs.statSync(outputPath).size > 1024;
   } catch {
     return false;
+  } finally {
+    try {
+      if (fs.existsSync(tmpTextPath)) fs.rmSync(tmpTextPath, { force: true });
+    } catch {
+      // ignore temp cleanup error
+    }
   }
 }
 
@@ -374,7 +394,7 @@ async function synthesizeFallbackWav(
   outputPath: string,
 ): Promise<void> {
   const estSec = Math.max(4, Math.min(60, Math.ceil(text.length / 4)));
-  await execFileAsync('ffmpeg', [
+  await execFileAsync(FFMPEG_BIN, [
     '-y',
     '-f',
     'lavfi',
@@ -486,7 +506,7 @@ async function synthesizeWithBreezeApi(
     try {
       fs.writeFileSync(tmpRaw, res.audioBuffer);
       await execFileAsync(
-        'ffmpeg',
+        FFMPEG_BIN,
         ['-y', '-i', tmpRaw, '-acodec', 'pcm_s16le', '-ar', '24000', '-ac', '1', outputPath],
         { timeout: 60_000 },
       );
@@ -577,7 +597,7 @@ async function synthesizeWithEdgeTts(
       return false;
     }
 
-    await execFileAsync('ffmpeg', [
+    await execFileAsync(FFMPEG_BIN, [
       '-y',
       '-i',
       tmpMp3,

@@ -7,7 +7,7 @@ import express from 'express';
 import { z } from 'zod';
 import { config } from '../config.js';
 import { db } from '../db.js';
-import { probeMedia } from '../media.js';
+import { FFMPEG_BIN, probeMedia } from '../media.js';
 import {
   BreezeCloudApiError,
   cloneAndSaveLocalAudioToBreezeCloud,
@@ -105,7 +105,7 @@ kaikouRouter.post('/clean-ref', async (req, res) => {
   fs.mkdirSync(path.dirname(dstPath), { recursive: true });
 
   try {
-    await execFileAsync('ffmpeg', [
+    await execFileAsync(FFMPEG_BIN, [
       '-y',
       '-i',
       srcPath,
@@ -374,7 +374,7 @@ kaikouRouter.post('/audition', async (req, res) => {
           '1',
           outPath,
         );
-        await execFileAsync('ffmpeg', ffArgs, { timeout: 60_000 });
+        await execFileAsync(FFMPEG_BIN, ffArgs, { timeout: 60_000 });
       }
 
       const probe = await probeMedia(outPath);

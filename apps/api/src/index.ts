@@ -14,11 +14,74 @@ import { internalRouter, isWorkerOnline } from './routes/internal.js';
 import { kaikouRouter } from './routes/kaikou.js';
 import { workbenchRouter } from './routes/workbench.js';
 import { storageRouter } from './storage.js';
+import { buildAllowedCorsOrigins, safeTokenEqual } from './security.js';
+
+function extractAuthToken(req: express.Request): string | null {
+  const authHeader = req.header('authorization');
+  if (authHeader && /^Bearer\s+/i.test(authHeader)) {
+    return authHeader.replace(/^Bearer\s+/i, '').trim();
+  }
+  const customHeader = req.header('x-workbench-token');
+  if (customHeader) return customHeader.trim();
+  // EventSource cannot attach custom headers; allow query token on SSE stream only
+  if (
+    req.method === 'GET' &&
+    req.path === '/system/metrics/stream' &&
+    typeof req.query.token === 'string'
+  ) {
+    return req.query.token.trim();
+  }
+  return null;
+}
+
+function requireLocalAuth(
+  req: express.Request,
+  res: express.Response,
+  next: express.NextFunction,
+): void {
+  if (config.disableLocalAuth || req.method === 'OPTIONS') {
+    next();
+    return;
+  }
+  const token = extractAuthToken(req);
+  if (!safeTokenEqual(token, config.apiAuthToken)) {
+    res.status(401).json({
+      code: 'UNAUTHORIZED',
+      error: 'Missing or invalid local authentication token',
+    });
+    return;
+  }
+  next();
+}
 
 export function createApp(): express.Express {
   const app = express();
+  const allowedOrigins = buildAllowedCorsOrigins(
+    config.apiPort,
+    config.corsAllowedOrigins,
+  );
+
+  app.use((req, res, next) => {
+    const origin = req.header('origin');
+    if (origin && !allowedOrigins.has(origin.replace(/\/+$/, ''))) {
+      res.status(403).json({
+        code: 'CORS_ORIGIN_FORBIDDEN',
+        error: `Origin "${origin}" is not allowed`,
+      });
+      return;
+    }
+    next();
+  });
+
   app.use(
     cors({
+      origin(origin, callback) {
+        if (!origin) {
+          callback(null, true);
+          return;
+        }
+        callback(null, allowedOrigins.has(origin.replace(/\/+$/, '')));
+      },
       exposedHeaders: ['Mcp-Session-Id', 'MCP-Protocol-Version'],
     }),
   );
@@ -28,25 +91,34 @@ export function createApp(): express.Express {
     res.json({
       ok: true,
       workerOnline: isWorkerOnline(),
-      runtimeRoot: config.runtimeRoot,
-      storageDir: config.storageDir,
-      dataDir: config.dataDir,
     });
   });
 
   app.use('/storage', storageRouter);
-  app.use('/mcp', mcpRouter);
-  app.use('/api/heygen', heygenRouter);
-  app.use('/api/breeze-cloud', breezeCloudRouter);
-  app.use('/api/avatar-profiles', avatarProfilesRouter);
-  app.use('/api/kaikou', kaikouRouter);
-  app.use('/api', agentMcpApiRouter);
-  app.use('/api', workbenchRouter);
+  app.use('/mcp', requireLocalAuth, mcpRouter);
+  app.use('/api/heygen', requireLocalAuth, heygenRouter);
+  app.use('/api/breeze-cloud', requireLocalAuth, breezeCloudRouter);
+  app.use('/api/avatar-profiles', requireLocalAuth, avatarProfilesRouter);
+  app.use('/api/kaikou', requireLocalAuth, kaikouRouter);
+  app.use('/api', requireLocalAuth, agentMcpApiRouter);
+  app.use('/api', requireLocalAuth, workbenchRouter);
   app.use('/internal', internalRouter);
 
   const webDistDir = path.join(config.repoRoot, 'apps/web/dist');
+  const serveIndexWithToken = (_req: express.Request, res: express.Response) => {
+    const indexPath = path.join(webDistDir, 'index.html');
+    const html = fs.readFileSync(indexPath, 'utf8');
+    const tokenScript = `<script>window.__DHW_TOKEN__=${JSON.stringify(config.apiAuthToken)};</script>`;
+    const injected = html.includes('</head>')
+      ? html.replace('</head>', `${tokenScript}</head>`)
+      : `${tokenScript}${html}`;
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(injected);
+  };
   if (fs.existsSync(webDistDir)) {
-    app.use(express.static(webDistDir));
+    app.get('/', serveIndexWithToken);
+    app.use(express.static(webDistDir, { index: false }));
     app.get('*', (req, res, next) => {
       if (
         req.path.startsWith('/api') ||
@@ -57,7 +129,7 @@ export function createApp(): express.Express {
         next();
         return;
       }
-      res.sendFile(path.join(webDistDir, 'index.html'));
+      serveIndexWithToken(req, res);
     });
   }
 
@@ -69,8 +141,44 @@ export function createApp(): express.Express {
       _next: express.NextFunction,
     ) => {
       if (res.headersSent) return;
-      const msg = err instanceof Error ? err.message : String(err);
-      res.status(500).json({ error: msg || 'Internal server error' });
+      const errObj = err as {
+        status?: number;
+        statusCode?: number;
+        type?: string;
+        message?: string;
+      };
+      if (errObj?.type === 'entity.too.large') {
+        res.status(413).json({
+          code: 'PAYLOAD_TOO_LARGE',
+          error: 'Request payload exceeds maximum allowed size',
+        });
+        return;
+      }
+      if (errObj?.type === 'entity.parse.failed' || (err instanceof SyntaxError && errObj?.status === 400)) {
+        res.status(400).json({
+          code: 'INVALID_JSON',
+          error: 'Malformed JSON request body',
+        });
+        return;
+      }
+      const status =
+        typeof errObj?.status === 'number'
+          ? errObj.status
+          : typeof errObj?.statusCode === 'number'
+            ? errObj.statusCode
+            : 500;
+      if (status >= 400 && status < 500) {
+        res.status(status).json({
+          code: 'BAD_REQUEST',
+          error: errObj?.message || 'Bad request',
+        });
+        return;
+      }
+      console.error('[@dh/api] Unhandled error:', err);
+      res.status(500).json({
+        code: 'INTERNAL_SERVER_ERROR',
+        error: 'Internal server error',
+      });
     },
   );
 

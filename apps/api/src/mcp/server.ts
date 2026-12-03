@@ -124,7 +124,26 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
 ] as const;
 const MCP_SERVER_NAME = 'digital-human-workbench-mcp';
 const MCP_SERVER_VERSION = '1.0.0';
-const activeMcpSessions = new Set<string>();
+const MCP_SESSION_TTL_MS = 30 * 60 * 1000;
+const MCP_MAX_SESSIONS = 100;
+const MCP_MAX_SSE_CLIENTS = 20;
+const activeMcpSessions = new Map<string, number>();
+let activeMcpSseClients = 0;
+
+function pruneMcpSessions(now = Date.now()): void {
+  for (const [sid, ts] of activeMcpSessions.entries()) {
+    if (now - ts > MCP_SESSION_TTL_MS) {
+      activeMcpSessions.delete(sid);
+    }
+  }
+  if (activeMcpSessions.size > MCP_MAX_SESSIONS) {
+    const sorted = [...activeMcpSessions.entries()].sort((a, b) => a[1] - b[1]);
+    const toRemove = sorted.length - MCP_MAX_SESSIONS;
+    for (let i = 0; i < toRemove; i++) {
+      activeMcpSessions.delete(sorted[i][0]);
+    }
+  }
+}
 
 const callHistory: McpToolCallRecord[] = [];
 const activeCallMap = new Map<
@@ -1494,7 +1513,9 @@ async function handleSingleJsonRpcRequest(
     if (method === 'initialize') {
       const negotiatedVersion = resolveNegotiatedProtocolVersion(params.protocolVersion);
       const sessionId = `dh_mcp_${crypto.randomUUID().slice(0, 12)}`;
-      activeMcpSessions.add(sessionId);
+      const now = Date.now();
+      pruneMcpSessions(now);
+      activeMcpSessions.set(sessionId, now);
       return {
         isNotification: false,
         newSessionId: sessionId,
@@ -1642,8 +1663,16 @@ mcpRouter.get('/', (req, res) => {
     accept.includes('text/event-stream') && !accept.includes('application/json');
 
   if (wantsSse) {
+    if (activeMcpSseClients >= MCP_MAX_SSE_CLIENTS) {
+      res.status(429).json({ error: 'Too many concurrent MCP SSE connections' });
+      return;
+    }
+    activeMcpSseClients += 1;
     const incomingSession = req.header('mcp-session-id');
     if (incomingSession) {
+      if (activeMcpSessions.has(incomingSession)) {
+        activeMcpSessions.set(incomingSession, Date.now());
+      }
       res.setHeader('Mcp-Session-Id', incomingSession);
     }
     res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
@@ -1659,7 +1688,11 @@ mcpRouter.get('/', (req, res) => {
     }, 25_000);
     keepalive.unref?.();
 
+    let closed = false;
     req.on('close', () => {
+      if (closed) return;
+      closed = true;
+      activeMcpSseClients = Math.max(0, activeMcpSseClients - 1);
       clearInterval(keepalive);
       if (!res.writableEnded) {
         res.end();
