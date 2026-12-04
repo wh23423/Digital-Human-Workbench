@@ -14,6 +14,7 @@ let tempRoot;
 let apiServer;
 let apiBaseUrl;
 let config;
+let db;
 
 function authHeaders(extra = {}) {
   return {
@@ -60,6 +61,8 @@ before(async () => {
 
   const cfgMod = await import('../dist/config.js');
   config = cfgMod.config;
+  const dbMod = await import('../dist/db.js');
+  db = dbMod.db;
   const appMod = await import('../dist/index.js');
   const app = appMod.createApp();
   await new Promise((resolve) => {
@@ -76,8 +79,17 @@ after(async () => {
   if (apiServer) {
     await new Promise((resolve) => apiServer.close(() => resolve()));
   }
+  try {
+    db?.close();
+  } catch {
+    // ignore
+  }
   if (tempRoot && fs.existsSync(tempRoot)) {
-    fs.rmSync(tempRoot, { recursive: true, force: true });
+    try {
+      fs.rmSync(tempRoot, { recursive: true, force: true });
+    } catch {
+      // Windows may keep a transient WAL handle for a few ms
+    }
   }
 });
 
@@ -194,13 +206,17 @@ test('V-206: smoke script authenticates and completes the first upload', async (
   assert.match(source, /X-Workbench-Token/);
 
   const smokeRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dhw-smoke-'));
-  const env = { ...process.env, RUNTIME_ROOT: smokeRoot, SMOKE_STOP_AFTER: 'upload' };
+  const env = {
+    ...process.env,
+    RUNTIME_ROOT: smokeRoot,
+    DATA_DIR: path.join(smokeRoot, 'data'),
+    STORAGE_DIR: path.join(smokeRoot, 'storage'),
+    TEMP_DIR: path.join(smokeRoot, 'temp'),
+    SMOKE_STOP_AFTER: 'upload',
+  };
   for (const key of [
     'API_AUTH_TOKEN',
     'WORKBENCH_AUTH_TOKEN',
-    'DATA_DIR',
-    'STORAGE_DIR',
-    'TEMP_DIR',
     'BUNDLES_DIR',
     'BROWSERS_DIR',
     'LOGS_DIR',

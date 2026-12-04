@@ -137,4 +137,9 @@ jobs:
           - SHA-256: ``$hash``
           "@
 
-          gh release create $tag $zip.FullName $shaFile --title "Digital Human Workbench $tag" --notes $notes --latest
+          if (gh release view $tag 2>$null) {
+            gh release upload $tag $zip.FullName $shaFile --clobber
+            gh release edit $tag --title "Digital Human Workbench $tag" --notes $notes --latest
+          } else {
+            gh release create $tag $zip.FullName $shaFile --title "Digital Human Workbench $tag" --notes $notes --latest
+          }
