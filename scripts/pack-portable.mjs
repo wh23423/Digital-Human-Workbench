@@ -31,7 +31,14 @@ function findHostBinary(tool) {
   }
 
   for (const c of candidates) {
-    if (fs.existsSync(c)) return c;
+    if (!fs.existsSync(c)) continue;
+    // Reject tiny Chocolatey/Scoop shim executables (< 5 MB); real static ffmpeg/ffprobe is 50-150 MB
+    const size = fs.statSync(c).size;
+    if (size < 5 * 1024 * 1024) {
+      console.warn(`[pack] Skipping small shim binary (${(size / 1024).toFixed(1)} KB): ${c}`);
+      continue;
+    }
+    return c;
   }
   throw new Error(
     `Missing ${exeName} for portable bundle. Install FFmpeg or set ${envKey}.`,

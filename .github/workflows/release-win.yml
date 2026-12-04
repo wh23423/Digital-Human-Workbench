@@ -31,8 +31,16 @@ jobs:
         shell: pwsh
         run: |
           choco install ffmpeg -y --no-progress
-          $ffDir = (Get-Command ffmpeg.exe -ErrorAction SilentlyContinue | Split-Path -Parent)
-          if ($ffDir) { Add-Content -Path $env:GITHUB_PATH -Value $ffDir }
+          $realFfmpeg = Get-ChildItem -Path "C:\ProgramData\chocolatey\lib" -Filter "ffmpeg.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 5MB } | Select-Object -First 1
+          $realFfprobe = Get-ChildItem -Path "C:\ProgramData\chocolatey\lib" -Filter "ffprobe.exe" -Recurse -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 5MB } | Select-Object -First 1
+          if (-not $realFfmpeg -or -not $realFfprobe) {
+            throw "Failed to locate real static ffmpeg.exe / ffprobe.exe (>5MB) after choco install"
+          }
+          Write-Host "Resolved real FFmpeg: $($realFfmpeg.FullName) ($([math]::Round($realFfmpeg.Length / 1MB, 1)) MB)"
+          Write-Host "Resolved real FFprobe: $($realFfprobe.FullName) ($([math]::Round($realFfprobe.Length / 1MB, 1)) MB)"
+          Add-Content -Path $env:GITHUB_ENV -Value "FFMPEG_PATH=$($realFfmpeg.FullName)"
+          Add-Content -Path $env:GITHUB_ENV -Value "FFPROBE_PATH=$($realFfprobe.FullName)"
+          Add-Content -Path $env:GITHUB_PATH -Value $realFfmpeg.DirectoryName
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
