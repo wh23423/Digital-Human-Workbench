@@ -133,7 +133,7 @@ jobs:
           name: DigitalHumanWorkbench-win64-portable
           path: dist-portable/DigitalHumanWorkbench-*-win64-portable.zip
 
-      - name: Publish GitHub Release
+      - name: Prepare Release Assets & Notes
         if: startsWith(github.ref, 'refs/tags/v')
         shell: pwsh
         env:
@@ -159,16 +159,24 @@ jobs:
             "- 已在 GitHub Actions windows-latest 全新云端虚拟机上剥离系统 Node/FFmpeg/Python 环境验证通过（fail = 0）。",
             "- SHA-256: $hash"
           ) -join "`n"
+          $notes | Out-File -Encoding utf8NoBOM -FilePath "dist-portable\RELEASE_NOTES.md"
 
-          $prevEap = $ErrorActionPreference
-          $ErrorActionPreference = 'Continue'
-          gh release view $tag *> $null
-          $releaseExists = ($LASTEXITCODE -eq 0)
-          $ErrorActionPreference = $prevEap
-
-          if ($releaseExists) {
-            gh release upload $tag $zip.FullName $shaFile --clobber
-            gh release edit $tag --title "Digital Human Workbench $tag" --notes $notes --latest
-          } else {
-            gh release create $tag $zip.FullName $shaFile --title "Digital Human Workbench $tag" --notes $notes --latest
+          # Clean any stale untagged draft release left over from re-tagging
+          $releases = gh api "repos/$env:GITHUB_REPOSITORY/releases" | ConvertFrom-Json
+          foreach ($rel in $releases) {
+            if ($rel.draft -and ($rel.tag_name -eq $tag -or $rel.name -eq "Digital Human Workbench $tag")) {
+              Write-Host "Deleting stale draft release id=$($rel.id) name=$($rel.name)"
+              gh api -X DELETE "repos/$env:GITHUB_REPOSITORY/releases/$($rel.id)"
+            }
           }
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Digital Human Workbench ${{ github.ref_name }}
+          body_path: dist-portable/RELEASE_NOTES.md
+          make_latest: true
+          files: |
+            dist-portable/DigitalHumanWorkbench-*-win64-portable.zip
+            dist-portable/DigitalHumanWorkbench-*-win64-portable.zip.sha256
