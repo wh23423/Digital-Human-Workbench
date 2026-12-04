@@ -160,7 +160,13 @@ jobs:
             "- SHA-256: $hash"
           ) -join "`n"
 
-          if (gh release view $tag 2>$null) {
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view $tag *> $null
+          $releaseExists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevEap
+
+          if ($releaseExists) {
             gh release upload $tag $zip.FullName $shaFile --clobber
             gh release edit $tag --title "Digital Human Workbench $tag" --notes $notes --latest
           } else {
