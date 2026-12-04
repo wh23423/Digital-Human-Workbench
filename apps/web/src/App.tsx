@@ -584,8 +584,9 @@ export const App: React.FC = () => {
 
   const [outputs, setOutputs] = useState<ProjectOutputsResponse | null>(null);
   const [selectedPreviewClipId, setSelectedPreviewClipId] = useState<string | null>(null);
+  const [selectedPreviewVoiceId, setSelectedPreviewVoiceId] = useState<string | null>(null);
   const [outputsOpen, setOutputsOpen] = useState(false);
-  const [outputsInitialTab, setOutputsInitialTab] = useState<'renders' | 'avatars'>('avatars');
+  const [outputsInitialTab, setOutputsInitialTab] = useState<'avatars' | 'voices'>('avatars');
   const [renderJob, setRenderJob] = useState<JobRecord | null>(null);
   const [renderDownloadUrl, setRenderDownloadUrl] = useState<string | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -689,7 +690,7 @@ export const App: React.FC = () => {
   }, [closeAllDrawers]);
 
   const openOutputsCenter = useCallback(
-    (tab: 'renders' | 'avatars' = 'avatars') => {
+    (tab: 'avatars' | 'voices' = 'avatars') => {
       closeAllDrawers();
       setOutputsInitialTab(tab);
       setOutputsOpen(true);
@@ -721,25 +722,6 @@ export const App: React.FC = () => {
       return { ...prev, audioUrl: match.previewUrl };
     });
   };
-
-  useEffect(() => {
-    let cancelled = false;
-    const tick = () => {
-      getHealth()
-        .then((health) => {
-          if (!cancelled) setWorkerOnline(Boolean(health.workerOnline));
-        })
-        .catch(() => {
-          if (!cancelled) setWorkerOnline(false);
-        });
-    };
-    tick();
-    const timer = window.setInterval(tick, 15000);
-    return () => {
-      cancelled = true;
-      window.clearInterval(timer);
-    };
-  }, []);
 
   const refreshBreeze = async () => {
     try {
@@ -973,6 +955,25 @@ export const App: React.FC = () => {
     [outputs],
   );
 
+  const generatedVoiceClips = useMemo(() => {
+    if (outputs?.voiceClips && outputs.voiceClips.length > 0) {
+      return outputs.voiceClips;
+    }
+    return assets
+      .filter((a) => a.kind === 'narration' && a.status === 'ready')
+      .map((a) => ({
+        id: a.id,
+        name: a.name,
+        mimeType: a.mimeType,
+        previewUrl: a.previewUrl || '',
+        localPath: a.storageKey,
+        exists: Boolean(a.previewUrl),
+        durationMs: a.durationMs ?? null,
+        sizeBytes: a.sizeBytes ?? 0,
+        createdAt: a.createdAt,
+      }));
+  }, [outputs, assets]);
+
   const activePreviewClip = useMemo(() => {
     if (generatedVideoClips.length === 0) return null;
     return (
@@ -980,6 +981,14 @@ export const App: React.FC = () => {
       generatedVideoClips[0]
     );
   }, [generatedVideoClips, selectedPreviewClipId]);
+
+  const activePreviewVoice = useMemo(() => {
+    if (generatedVoiceClips.length === 0) return null;
+    return (
+      generatedVoiceClips.find((v) => v.id === selectedPreviewVoiceId) ??
+      generatedVoiceClips[0]
+    );
+  }, [generatedVoiceClips, selectedPreviewVoiceId]);
 
   const audioAssets = useMemo(
     () => assets.filter((a) => a.kind === 'audio' || a.kind === 'narration'),
@@ -996,10 +1005,11 @@ export const App: React.FC = () => {
     [assets],
   );
 
-  // Keep Step 3 voice selection synced when Step 2 produces a new narration or uploads a recording
+  // Keep Step 3 voice selection & Step 4 voice preview synced when Step 2 produces a new narration
   useEffect(() => {
     if (narrationInfo?.narrationAssetId) {
       setSelectedVoiceAssetId(narrationInfo.narrationAssetId);
+      setSelectedPreviewVoiceId(narrationInfo.narrationAssetId);
     }
   }, [narrationInfo?.narrationAssetId]);
 
@@ -1789,14 +1799,8 @@ export const App: React.FC = () => {
       const draftHasBroll = Boolean(
         timeline && timeline.clips.some((c) => c.kind !== 'avatar'),
       );
-      const layoutMismatch = Boolean(
-        timeline &&
-          (layoutMode === 'full-avatar'
-            ? draftHasBroll
-            : hasBrollAssets && !draftHasBroll),
-      );
       const needsFreshDraft =
-        !draft || !timeline || timeline.narration.assetId !== voiceId || layoutMismatch;
+        !draft || !timeline || timeline.narration.assetId !== voiceId || draftHasBroll;
 
       if (needsFreshDraft) {
         setAvatarGenProgress((prev) =>
@@ -1805,17 +1809,14 @@ export const App: React.FC = () => {
                 ...prev,
                 stage: 'drafting',
                 progress: 8,
-                detail:
-                  layoutMode === 'full-avatar'
-                    ? '正在按「全程数字人连贯口播」编排单段完整草稿...'
-                    : '正在根据所选形象与步骤 2 语音自动编排剪辑草稿...',
+                detail: '正在准备数字人口播任务参数...',
               }
             : prev,
         );
         const draftRes = await generateDraft(projectId, {
           narrationAssetId: voiceId,
           portraitAssetId: activePortraitAsset.id,
-          layoutMode,
+          layoutMode: 'full-avatar',
           captions:
             narrationInfo?.narrationAssetId === voiceId ? narrationInfo.captions : undefined,
         });
@@ -2340,10 +2341,6 @@ export const App: React.FC = () => {
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
           target.isContentEditable);
-      if (isSaveShortcut(event)) {
-        event.preventDefault();
-        void handleSaveDraftEdits();
-      }
       if (isGenerateShortcut(event) && !typing) {
         event.preventDefault();
         if (preflightBlocksGeneration || !activeVoiceAsset || !activePortraitAsset) {
@@ -2515,7 +2512,7 @@ export const App: React.FC = () => {
                 className="btn-glass btn-sm"
                 onClick={() => openOutputsCenter('avatars')}
               >
-                成品库 ({generatedVideoClips.length})
+                成品库 ({generatedVideoClips.length + generatedVoiceClips.length})
               </button>
 
               <ApplePrismAgentButton
@@ -2593,9 +2590,9 @@ export const App: React.FC = () => {
             onClick={() => scrollToStep('step-prep', true)}
           >
             <span className="stepper-num">1</span>
-            <span>形象与素材</span>
+            <span>数字人形象</span>
             <span className="stepper-meta">
-              {activeAvatarProfile?.name || (activePortraitAsset ? '已就绪' : '待上传')}
+              {activeAvatarProfile?.name || (activePortraitAsset ? '已就绪' : '待配置')}
             </span>
           </button>
           <button
@@ -2604,31 +2601,33 @@ export const App: React.FC = () => {
             onClick={() => scrollToStep('step-voice')}
           >
             <span className="stepper-num">2</span>
-            <span>语音配音</span>
+            <span>语音生成</span>
             <span className="stepper-meta">
               {studioWorkspaceMode === 'cloud' ? '云端' : '本机'}
             </span>
           </button>
           <button
             type="button"
-            className={`stepper-item${draft ? ' is-done' : ''}`}
+            className={`stepper-item${generatedVideoClips.length > 0 ? ' is-done' : ''}`}
             onClick={() => scrollToStep('step-avatar')}
           >
             <span className="stepper-num">3</span>
-            <span>视频生成</span>
+            <span>数字人生成</span>
             <span className="stepper-meta">
               {generatedVideoClips.length > 0 ? `${generatedVideoClips.length} 条` : '待生成'}
             </span>
           </button>
           <button
             type="button"
-            className={`stepper-item${activePreviewClip ? ' is-done' : ''}`}
+            className={`stepper-item${activePreviewClip || activePreviewVoice ? ' is-done' : ''}`}
             onClick={() => scrollToStep('step-delivery')}
           >
             <span className="stepper-num">4</span>
-            <span>成品交付</span>
+            <span>语音与数字人预览</span>
             <span className="stepper-meta">
-              {activePreviewClip ? '可下载' : '等待成片'}
+              {generatedVideoClips.length + generatedVoiceClips.length > 0
+                ? `视频 ${generatedVideoClips.length} · 语音 ${generatedVoiceClips.length}`
+                : '待生成'}
             </span>
           </button>
         </nav>
@@ -2660,15 +2659,10 @@ export const App: React.FC = () => {
                 </button>
               </div>
             ) : null}
-            {demoNotice ? (
-              <div className="glass-card" role="status" data-testid="demo-assets-notice">
-                {demoNotice}
-              </div>
-            ) : null}
             {!onboardingDismissed ? (
               <div className="glass-card" data-testid="onboarding-banner">
                 <strong>第一次使用可以按这四步走：</strong>
-                <span> 1 上传形象图（会自动建成数字人形象） · 2 合成口播 · 3 生成数字人 · 4 导出成片。快捷键：Ctrl/Cmd+S 保存草稿，Ctrl/Cmd+Enter 生成。</span>
+                <span> 1 配置数字人形象 · 2 合成口播语音 · 3 生成数字人视频 · 4 预览并在文件夹中打开。快捷键：Ctrl/Cmd+Enter 一键生成数字人。</span>
                 <button
                   type="button"
                   className="btn-ghost btn-sm"
@@ -2682,7 +2676,7 @@ export const App: React.FC = () => {
               </div>
             ) : null}
 
-            {/* Prep Summary Bar (Keeps Step 2 above the fold once avatar/assets exist) */}
+            {/* Prep Summary Bar (Keeps Step 2 above the fold once avatar exists) */}
             <div id="step-prep" className="prep-collapse-bar glass-card">
               <div className="prep-collapse-left">
                 <span className="step-num">1</span>
@@ -2695,11 +2689,11 @@ export const App: React.FC = () => {
                 ) : null}
                 <div className="prep-collapse-text">
                   <strong>
-                    形象与素材管理
+                    数字人形象管理
                     {activeAvatarProfile ? ` · 当前默认：${activeAvatarProfile.name}` : ''}
                   </strong>
                   <span className="muted">
-                    形象档案 {avatarProfiles.length} 个 · 原始素材 {sourceAssetsCount} 项 · 生成产物 {generatedAssetsCount} 项
+                    已存档形象 {avatarProfiles.length} 个
                   </span>
                 </div>
               </div>
@@ -2710,323 +2704,23 @@ export const App: React.FC = () => {
                 aria-expanded={prepExpanded}
                 onClick={() => setPrepExpanded((v) => !v)}
               >
-                {prepExpanded ? '收起形象与素材' : '展开管理形象与素材'}
+                {prepExpanded ? '收起形象管理' : '展开管理形象'}
               </button>
             </div>
 
             {prepExpanded ? (
-              <>
-            {/* Avatar Profile Studio (Local Archive + Agent Auto-Configure) */}
-            <AvatarStudioPanel
-              projectId={projectId}
-              heygenLoggedIn={Boolean(heygenStatus?.loggedIn)}
-              audioAssets={audioAssets}
-              preselectedImageAsset={preselectedAvatarImage}
-              onClearPreselected={() => setPreselectedAvatarImage(null)}
-              onAssetsChanged={() => refreshAssets(projectId)}
-              onProfilesChanged={handleProfilesChanged}
-              onProfileActivated={handleAvatarProfileActivated}
-              onUseVoiceForClone={handleUseAvatarVoiceForClone}
-              onOpenHeyGenDrawer={openHeyGenDrawer}
-            />
-
-            {/* Step 1: Asset Preparation */}
-            <section className="glass-card">
-              <div className="card-head">
-                <h2>
-                  <span className="step-num">1</span>
-                  准备素材（形象图 / 录屏 / 配乐 / 参考人声）
-                </h2>
-                <div className="card-head-meta">
-                  <span className="muted">
-                    原始 {sourceAssetsCount} · 生成产物 {generatedAssetsCount}
-                  </span>
-                  {filteredAssets.length > 8 ? (
-                    <button
-                      type="button"
-                      className="btn-ghost btn-sm"
-                      onClick={() => setAssetsExpanded((v) => !v)}
-                    >
-                      {assetsExpanded ? '收起列表' : `展开全部 (${filteredAssets.length})`}
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-
-              <div className="toolbar-split">
-                <div className="control-group">
-                  <select
-                    className="glass-select"
-                    aria-label="上传素材类型"
-                    value={uploadKind}
-                    onChange={(e) => setUploadKind(e.target.value as AssetKind)}
-                  >
-                    <option value="portrait">竖屏形象图或视频</option>
-                    <option value="broll">录屏或产品演示</option>
-                    <option value="image">图片素材</option>
-                    <option value="audio">人声或参考音频</option>
-                    <option value="music">背景配乐</option>
-                  </select>
-                  <label className="btn-glow file-label">
-                    <IconUpload />
-                    上传本地素材
-                    <input type="file" onChange={handleUpload} />
-                  </label>
-                </div>
-
-                <div className="toolbar-right">
-                  <div className="asset-filter-tabs" role="tablist" aria-label="素材分类筛选">
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={assetFilter === 'source'}
-                      className={assetFilter === 'source' ? 'active' : ''}
-                      onClick={() => setAssetFilter('source')}
-                    >
-                      原始素材 ({sourceAssetsCount})
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={assetFilter === 'generated'}
-                      className={assetFilter === 'generated' ? 'active' : ''}
-                      onClick={() => setAssetFilter('generated')}
-                    >
-                      生成产物 ({generatedAssetsCount})
-                    </button>
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={assetFilter === 'all'}
-                      className={assetFilter === 'all' ? 'active' : ''}
-                      onClick={() => setAssetFilter('all')}
-                    >
-                      全部 ({assets.length})
-                    </button>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-glass"
-                    disabled={Boolean(busy)}
-                    onClick={handleGenerateDemoAssets}
-                  >
-                    <IconSpark />
-                    一键生成演示素材
-                  </button>
-                </div>
-              </div>
-
-              {/* Inline Media Preview Dock */}
-              {previewAsset ? (
-                <div className="asset-preview-dock" role="region" aria-label="素材预览器">
-                  <div className="asset-preview-stage">
-                    {previewAsset.previewUrl && previewAsset.mimeType.startsWith('image/') ? (
-                      <img src={previewAsset.previewUrl} alt={previewAsset.name} />
-                    ) : previewAsset.previewUrl && previewAsset.mimeType.startsWith('video/') ? (
-                      <video
-                        key={previewAsset.id}
-                        src={previewAsset.previewUrl}
-                        controls
-                        playsInline
-                      />
-                    ) : previewAsset.previewUrl && previewAsset.mimeType.startsWith('audio/') ? (
-                      <div className="asset-preview-audio-box">
-                        <div className="asset-preview-audio-label">
-                          {ASSET_KIND_LABELS[previewAsset.kind]} · {previewAsset.name}
-                        </div>
-                        <audio key={previewAsset.id} src={previewAsset.previewUrl} controls />
-                      </div>
-                    ) : (
-                      <div className="muted">暂不支持此格式的在线预览</div>
-                    )}
-                  </div>
-
-                  <div className="asset-preview-info">
-                    <div className="asset-preview-head">
-                      <strong title={previewAsset.name}>{previewAsset.name}</strong>
-                      <span className="asset-kind-tag">
-                        {ASSET_KIND_LABELS[previewAsset.kind]}
-                      </span>
-                    </div>
-                    <div className="asset-preview-meta">
-                      <span>ID: <code>{previewAsset.id}</code></span>
-                      <span>类型：{previewAsset.mimeType}</span>
-                      {previewAsset.width && previewAsset.height ? (
-                        <span>分辨率：{previewAsset.width}×{previewAsset.height}</span>
-                      ) : null}
-                      {previewAsset.durationMs ? (
-                        <span>时长：{(previewAsset.durationMs / 1000).toFixed(2)} 秒</span>
-                      ) : null}
-                      {previewAsset.sizeBytes ? (
-                        <span>大小：{(previewAsset.sizeBytes / 1024 / 1024).toFixed(2)} MB</span>
-                      ) : null}
-                    </div>
-                    <div className="asset-preview-actions">
-                      {previewAsset.mimeType.startsWith('image/') ? (
-                        <button
-                          type="button"
-                          className="btn-glow btn-sm"
-                          onClick={() => setPreselectedAvatarImage(previewAsset)}
-                        >
-                          用此图新建数字人形象
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="btn-glass btn-sm"
-                        onClick={() => {
-                          void navigator.clipboard?.writeText(previewAsset.id);
-                          setCopiedAssetId(previewAsset.id);
-                          setTimeout(() => setCopiedAssetId(null), 1500);
-                        }}
-                      >
-                        {copiedAssetId === previewAsset.id ? '已复制编号' : '复制素材编号'}
-                      </button>
-                      {previewAsset.previewUrl ? (
-                        <a
-                          className="btn-ghost btn-sm"
-                          href={previewAsset.previewUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          新标签页打开 ↗
-                        </a>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="btn-ghost btn-sm danger-text"
-                        disabled={Boolean(busy)}
-                        onClick={() => handleDeleteAsset(previewAsset)}
-                      >
-                        删除素材
-                      </button>
-                      <button
-                        type="button"
-                        className="btn-ghost btn-sm"
-                        onClick={() => setPreviewAssetId(null)}
-                      >
-                        关闭预览
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              ) : null}
-
-              {assets.some((asset) => asset.status === 'pending' || asset.status === 'failed') ? (
-                <div className="diag-strip" data-testid="stale-assets">
-                  {assets
-                    .filter((asset) => asset.status === 'pending' || asset.status === 'failed')
-                    .map((asset) => (
-                      <div key={asset.id} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                        <span>
-                          {asset.name} · {asset.status === 'pending' ? '上传未完成' : '入库失败'}
-                        </span>
-                        {asset.status === 'failed' ? (
-                          retryFiles[asset.id] ? (
-                            <button
-                              type="button"
-                              className="btn-glow btn-xs"
-                              data-testid="retry-asset-upload"
-                              disabled={Boolean(busy)}
-                              onClick={() => void handleRetryAsset(asset)}
-                            >
-                              重试
-                            </button>
-                          ) : (
-                            <label className="btn-glow btn-xs" data-testid="retry-asset-upload">
-                              重试
-                              <input
-                                type="file"
-                                hidden
-                                onChange={(event) => {
-                                  const picked = event.target.files?.[0];
-                                  event.target.value = '';
-                                  if (picked) void handleRetryAsset(asset, picked);
-                                }}
-                              />
-                            </label>
-                          )
-                        ) : null}
-                        <button
-                          type="button"
-                          className="btn-ghost btn-xs"
-                          onClick={() => handleDeleteAsset(asset)}
-                        >
-                          清理
-                        </button>
-                      </div>
-                    ))}
-                </div>
-              ) : null}
-              <div className={`asset-grid-wrap ${assetsExpanded ? 'expanded' : ''}`}>
-                {filteredAssets.length === 0 ? (
-                  <div className="avatar-empty-state">
-                    <span>
-                      {assetFilter === 'source'
-                        ? '当前还没有上传原始素材（形象图 / 录屏 / 配乐）。可点击上方「上传本地素材」或切换至「生成产物」查看历史合成文件。'
-                        : '该分类下暂无素材。'}
-                    </span>
-                  </div>
-                ) : (
-                  <div className="asset-grid">
-                    {filteredAssets.map((a) => {
-                      const isSelected = previewAssetId === a.id;
-                      const isImage = a.mimeType.startsWith('image/');
-                      const isVideo = a.mimeType.startsWith('video/');
-                      const isAudio = a.mimeType.startsWith('audio/');
-                      return (
-                        <button
-                          key={a.id}
-                          type="button"
-                          className={`asset-tile ${isSelected ? 'selected' : ''}`}
-                          onClick={() => setPreviewAssetId(isSelected ? null : a.id)}
-                          title="点击预览素材内容"
-                        >
-                          <div className="asset-tile-thumb">
-                            {isImage && a.previewUrl ? (
-                              <img src={a.previewUrl} alt={a.name} loading="lazy" />
-                            ) : isVideo && a.previewUrl ? (
-                              <video src={a.previewUrl} muted preload="none" playsInline />
-                            ) : isAudio ? (
-                              <div className="asset-tile-audio-glyph" aria-hidden="true">
-                                <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
-                                  <path d="M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4" />
-                                </svg>
-                              </div>
-                            ) : (
-                              <div className="asset-tile-audio-glyph" aria-hidden="true">FILE</div>
-                            )}
-                            {a.durationMs ? (
-                              <span className="asset-thumb-dur">
-                                {(a.durationMs / 1000).toFixed(1)}s
-                              </span>
-                            ) : null}
-                          </div>
-
-                          <div className="asset-tile-body">
-                            <div className="asset-tile-head">
-                              <div className="name" title={a.name}>
-                                {a.name}
-                              </div>
-                              <span
-                                className={`asset-kind-tag ${GENERATED_ASSET_KINDS.has(a.kind) ? 'is-generated' : ''}`}
-                              >
-                                {ASSET_KIND_LABELS[a.kind] || a.kind}
-                              </span>
-                            </div>
-                            <div className="muted">
-                              {a.width && a.height ? `${a.width}×${a.height}` : a.mimeType}
-                              {a.durationMs ? ` · ${(a.durationMs / 1000).toFixed(1)}s` : ''}
-                            </div>
-                          </div>
-                        </button>
-                      );
-                    })}
-                  </div>
-                )}
-              </div>
-            </section>
-              </>
+              <AvatarStudioPanel
+                projectId={projectId}
+                heygenLoggedIn={Boolean(heygenStatus?.loggedIn)}
+                audioAssets={audioAssets}
+                preselectedImageAsset={preselectedAvatarImage}
+                onClearPreselected={() => setPreselectedAvatarImage(null)}
+                onAssetsChanged={() => refreshAssets(projectId)}
+                onProfilesChanged={handleProfilesChanged}
+                onProfileActivated={handleAvatarProfileActivated}
+                onUseVoiceForClone={handleUseAvatarVoiceForClone}
+                onOpenHeyGenDrawer={openHeyGenDrawer}
+              />
             ) : null}
 
             {/* Step 2: Breeze TTS 2 Voice Studio (Dual Workbench: Local GPU vs Breeze Cloud API) */}
@@ -4065,14 +3759,13 @@ export const App: React.FC = () => {
               ) : null}
             </section>
 
-            {/* Step 3: Draft, Avatar Clips & Caption Editing */}
+            {/* Step 3: Digital Human Video Generation */}
             <section id="step-avatar" className="glass-card">
               <div className="card-head">
                 <h2>
                   <span className="step-num">3</span>
-                  选择形象与语音、生成数字人视频与字幕微调
+                  选择形象与语音，生成数字人视频
                 </h2>
-                {draft ? <span className="glass-pill">Revision #{draft.revision}</span> : null}
               </div>
 
               {/* Source Binding Bar: Synced Avatar Profile + Step 2 Voice */}
@@ -4182,21 +3875,6 @@ export const App: React.FC = () => {
 
               <div className="heygen-channel-bar">
                 <label className="heygen-channel-field">
-                  <span className="muted">镜头模式</span>
-                  <select
-                    className="glass-select select-sm"
-                    aria-label="数字人镜头模式"
-                    value={layoutMode}
-                    onChange={(e) =>
-                      setLayoutMode(e.target.value as 'full-avatar' | 'with-broll')
-                    }
-                  >
-                    <option value="full-avatar">全程数字人连贯口播（1 条完整视频）</option>
-                    <option value="with-broll">头尾口播 + 中间插播录屏</option>
-                  </select>
-                </label>
-
-                <label className="heygen-channel-field">
                   <span className="muted">数字人通道</span>
                   <select
                     className="glass-select select-sm"
@@ -4272,28 +3950,6 @@ export const App: React.FC = () => {
                 <div className="pipeline-primary-steps">
                   <button
                     type="button"
-                    className={
-                      !draft || !step3Metrics.draftMatchesVoice ? 'btn-glow' : 'btn-glass'
-                    }
-                    disabled={Boolean(busy) || !activeVoiceAsset}
-                    onClick={handleGenerateDraft}
-                  >
-                    {draft && step3Metrics.draftMatchesVoice ? (
-                      <IconCheck />
-                    ) : (
-                      <span className="step-badge">1</span>
-                    )}
-                    {draft && !step3Metrics.draftMatchesVoice
-                      ? '按新语音更新草稿'
-                      : '生成/刷新剪辑草稿'}
-                  </button>
-
-                  <span className="pipeline-arrow" aria-hidden="true">
-                    <IconChevronRight />
-                  </span>
-
-                  <button
-                    type="button"
                     className="btn-glow"
                     data-testid="step3-generate-avatar-btn"
                     disabled={
@@ -4308,7 +3964,7 @@ export const App: React.FC = () => {
                         : !activeVoiceAsset
                           ? '请先完成步骤 2 的口播语音'
                           : !activePortraitAsset
-                            ? '请先上传人像，或选择一个数字人形象'
+                            ? '请先在步骤 1 配置或上传数字人形象'
                             : preflightBlocksGeneration
                               ? heygenPreflight?.blockers[0] || 'HeyGen 预检未通过'
                               : '使用当前形象和口播生成数字人视频'
@@ -4317,9 +3973,7 @@ export const App: React.FC = () => {
                   >
                     {avatarLog && avatarGenProgress?.status === 'completed' ? (
                       <IconCheck />
-                    ) : (
-                      <span className="step-badge">2</span>
-                    )}
+                    ) : null}
                     {avatarGenProgress?.status === 'running'
                       ? `生成中 ${avatarGenProgress.progress}%...`
                       : '一键生成数字人口播'}
@@ -4328,7 +3982,7 @@ export const App: React.FC = () => {
                     <p className="muted" data-testid="generate-disabled-reason">
                       {!activeVoiceAsset
                         ? '生成按钮已禁用：还没有可用的口播语音。'
-                        : '生成按钮已禁用：还没有可用的数字人形象。上传图片后会自动建档，也可以选择其他项目里的形象直接复用。'}
+                        : '生成按钮已禁用：还没有可用的数字人形象。请在步骤 1 上传图片建档或选择已有形象。'}
                     </p>
                   ) : activeAvatarProfile && activeAvatarProfile.projectId !== projectId ? (
                     <p className="muted" data-testid="cross-project-avatar-hint">
@@ -4336,31 +3990,6 @@ export const App: React.FC = () => {
                     </p>
                   ) : null}
                 </div>
-
-                <button
-                  type="button"
-                  className={timelineDirty ? 'btn-glow' : 'btn-glass'}
-                  disabled={Boolean(busy) || !draft || !timeline}
-                  onClick={() => void handleSaveDraftEdits()}
-                >
-                  {timelineDirty ? <span className="dirty-dot" aria-hidden="true" /> : null}
-                  保存字幕与配乐微调
-                </button>
-                {draftConflict ? (
-                  <div className="diag-strip" data-testid="draft-conflict-actions">
-                    <span>{draftConflict}</span>
-                    <button type="button" className="btn-glass btn-xs" onClick={() => void reloadLatestDraft()}>
-                      重新加载
-                    </button>
-                    <button
-                      type="button"
-                      className="btn-glow btn-xs"
-                      onClick={() => void handleSaveDraftEdits(true)}
-                    >
-                      覆盖保存
-                    </button>
-                  </div>
-                ) : null}
               </div>
 
               {/* Duration Breakdown & Accurate Cost Forecast */}
@@ -4377,42 +4006,20 @@ export const App: React.FC = () => {
                 <div className="heygen-preflight-body">
                   <div className="step3-metrics-row">
                     <div className="step3-metric-cell">
-                      <span className="muted">视频总时长</span>
+                      <span className="muted">口播时长</span>
                       <strong>
-                        {step3Metrics.totalVideoSec > 0
-                          ? `${step3Metrics.totalVideoSec.toFixed(2)}s`
+                        {step3Metrics.voiceDurSec > 0
+                          ? `${step3Metrics.voiceDurSec.toFixed(2)}s`
                           : '—'}
                       </strong>
-                      <span className="muted">
-                        {timeline && step3Metrics.draftMatchesVoice
-                          ? `共 ${timeline.clips.length} 段镜头`
-                          : '按步骤 2 语音时长'}
-                      </span>
-                    </div>
-
-                    <div className="step3-metric-cell">
-                      <span className="muted">数字人出镜时长</span>
-                      <strong>
-                        {step3Metrics.avatarTotalSec > 0
-                          ? `${step3Metrics.avatarTotalSec.toFixed(2)}s`
-                          : '—'}
-                      </strong>
-                      <span className="muted">
-                        {step3Metrics.avatarClips.length > 0
-                          ? `${step3Metrics.avatarClips.length} 段口播 · 录屏 ${step3Metrics.brollTotalSec.toFixed(1)}s`
-                          : '未拆分 B-roll（全段口播）'}
-                      </span>
+                      <span className="muted">全程数字人连贯口播</span>
                     </div>
 
                     <div className="step3-metric-cell">
                       <span className="muted">HeyGen 计费秒数</span>
                       <strong>{step3Metrics.billedSeconds}s</strong>
                       <span className="muted">
-                        {step3Metrics.avatarClips.length > 0
-                          ? step3Metrics.avatarClips
-                              .map((c) => `#${c.seq}:${c.durationSec.toFixed(1)}s→${c.billedSec}s`)
-                              .join(' + ')
-                          : `单段向上取整 (${step3Metrics.creditsPerSec} 积分/秒)`}
+                        单段向上取整 ({step3Metrics.creditsPerSec} 积分/秒)
                       </span>
                     </div>
 
@@ -4568,115 +4175,31 @@ export const App: React.FC = () => {
                   {avatarLog}
                 </p>
               ) : null}
-
-              {timeline ? (
-                <div>
-                  <div className="caption-editor-head">
-                    <span className="muted">
-                      镜头 {timeline.clips.length} 段 · 总时长{' '}
-                      {(timeline.durationInFrames / timeline.canvas.fps).toFixed(1)}s
-                    </span>
-                    {timeline.music ? (
-                      <label className="music-slider-label">
-                        配乐音量 {Math.round(timeline.music.volume * 100)}%
-                        <input
-                          className="glass-range"
-                          type="range"
-                          min={0}
-                          max={0.5}
-                          step={0.02}
-                          value={timeline.music.volume}
-                          onChange={(e) => {
-                            setTimelineDirty(true);
-                            setTimeline({
-                              ...timeline,
-                              music: {
-                                ...timeline.music!,
-                                volume: Number(e.target.value),
-                              },
-                            });
-                          }}
-                        />
-                      </label>
-                    ) : null}
-                    <button
-                      type="button"
-                      className="btn-glass btn-xs"
-                      data-testid="add-caption"
-                      onClick={() => {
-                        const fps = timeline.canvas.fps || 30;
-                        const duration = timeline.durationInFrames;
-                        const preferred = timeline.captions.at(-1)?.endFrame ?? 0;
-                        const start = Math.max(0, Math.min(preferred, Math.max(0, duration - 2)));
-                        const endFrame = Math.max(start + 1, Math.min(duration, start + fps * 2));
-                        if (endFrame > duration || endFrame <= start) {
-                          setError('当前成片时长不够，无法再添加字幕。');
-                          return;
-                        }
-                        setTimelineDirty(true);
-                        setTimeline({
-                          ...timeline,
-                          captions: [
-                            ...timeline.captions,
-                            { text: '新字幕', startFrame: start, endFrame },
-                          ],
-                        });
-                      }}
-                    >
-                      添加字幕
-                    </button>
-                  </div>
-                  {timeline.captions.length === 0 ? (
-                    <p className="muted">当前没有字幕，点击「添加字幕」插入一句。</p>
-                  ) : null}
-                  {timeline.captions.map((cap, idx) => (
-                    <div key={idx} className="caption-row">
-                      <span className="muted">
-                        [{cap.startFrame}-{cap.endFrame}]
-                      </span>
-                      <span className="muted">
-                        {((cap.endFrame - cap.startFrame) / (timeline.canvas.fps || 30)).toFixed(1)}s
-                      </span>
-                      <input
-                        className="glass-input"
-                        aria-label={`字幕第 ${idx + 1} 句`}
-                        value={cap.text}
-                        onChange={(e) => {
-                          const next = [...timeline.captions];
-                          next[idx] = { ...cap, text: e.target.value };
-                          setTimelineDirty(true);
-                          setTimeline({ ...timeline, captions: next });
-                        }}
-                      />
-                    </div>
-                  ))}
-                </div>
-              ) : null}
             </section>
 
-            {/* Step 4: Generated Video Preview & Delivery Studio */}
+            {/* Step 4: Generated Voice & Digital Human Preview Studio */}
             <div id="step-delivery">
-            <VideoPreviewStudio
-              projectId={projectId}
-              clips={generatedVideoClips}
-              renderedOutputs={outputs?.renders ?? []}
-              selectedClipId={activePreviewClip?.id ?? null}
-              onSelectClip={setSelectedPreviewClipId}
-              avatarGenProgress={avatarGenProgress}
-              avatarElapsedSec={avatarElapsedSec}
-              canGenerate={Boolean(activeVoiceAsset && activePortraitAsset)}
-              busy={busy}
-              onGenerate={() => void handleGenerateAvatarClips()}
-              draft={draft}
-              timelineDirty={timelineDirty}
-              renderJob={renderJob}
-              renderDownloadUrl={renderDownloadUrl}
-              renderError={renderError}
-              workerOnline={workerOnline}
-              onSubmitRender={() => void handleSubmitFinalRender()}
-              onRefresh={() => refreshOutputs(projectId)}
-              onOpenOutputsCenter={() => openOutputsCenter('renders')}
-            />
+              <VideoPreviewStudio
+                projectId={projectId}
+                clips={generatedVideoClips}
+                voiceClips={generatedVoiceClips}
+                selectedClipId={activePreviewClip?.id ?? null}
+                onSelectClip={setSelectedPreviewClipId}
+                selectedVoiceId={activePreviewVoice?.id ?? null}
+                onSelectVoice={setSelectedPreviewVoiceId}
+                onUseVoiceInStep3={(voiceId) => {
+                  setSelectedVoiceAssetId(voiceId);
+                  scrollToStep('step-avatar');
+                }}
+                onGoToVoiceStudio={() => scrollToStep('step-voice')}
+                avatarGenProgress={avatarGenProgress}
+                avatarElapsedSec={avatarElapsedSec}
+                canGenerate={Boolean(activeVoiceAsset && activePortraitAsset)}
+                busy={busy}
+                onGenerate={() => void handleGenerateAvatarClips()}
+                onRefresh={() => refreshOutputs(projectId)}
+                onOpenOutputsCenter={(tab) => openOutputsCenter(tab)}
+              />
             </div>
           </div>
 
@@ -4817,12 +4340,20 @@ export const App: React.FC = () => {
                     </span>
                   </div>
                   <div className="sidebar-preview-actions">
+                    <button
+                      type="button"
+                      className="btn-glow btn-xs"
+                      onClick={() => void openLocalFolder('avatars', projectId, activePreviewClip.id)}
+                    >
+                      打开文件夹
+                    </button>
                     {activePreviewClip.exists ? (
                       <a
                         className="btn-glow btn-glow-success btn-xs"
                         href={buildStorageDownloadHref(
                           activePreviewClip.previewUrl,
                           `${activePreviewClip.name.replace(/\.mp4$/i, '')}.mp4`,
+                          '.mp4',
                         )}
                         download={`${activePreviewClip.name.replace(/\.mp4$/i, '')}.mp4`}
                       >

@@ -86,13 +86,12 @@ test('V-106: paid shortcuts require a cost confirmation and stay behind the pref
   );
 });
 
-test('V-105: save shortcut works even while an input is focused', () => {
+test('V-105: shortcut helpers match Ctrl/Cmd keys and App wires generate shortcut safely', () => {
   assert.equal(isSaveShortcut({ key: 's', ctrlKey: true, metaKey: false }), true);
   assert.equal(isSaveShortcut({ key: 'S', ctrlKey: false, metaKey: true }), true);
   assert.equal(isSaveShortcut({ key: 's', ctrlKey: false, metaKey: false }), false);
   const app = fs.readFileSync(path.join(repoRoot, 'apps/web/src/App.tsx'), 'utf8');
-  assert.match(app, /isSaveShortcut\(event\)/);
-  assert.doesNotMatch(app, /isSaveShortcut\(event\) && !typing/);
+  assert.match(app, /isGenerateShortcut\(event\) && !typing/);
 });
 
 test('V-102: a padded 2.0s timeline still uses the stored 1.5s audio', () => {
@@ -149,12 +148,19 @@ test('V-104: single-clip progress moves through stages instead of jumping from 1
   assert.equal(tickProgressWithinStage(submitting + 6, submitting + 6), submitting + 6);
 });
 
-test('V-101: failed assets can be retried from the library row', () => {
+test('V-101: failed-asset retry rule and streamlined voice+avatar workbench UI', () => {
   assert.equal(canRetryFailedAsset('failed'), true);
   assert.equal(canRetryFailedAsset('ready'), false);
   const app = fs.readFileSync(path.join(repoRoot, 'apps/web/src/App.tsx'), 'utf8');
-  assert.match(app, /data-testid="retry-asset-upload"/);
-  assert.match(app, /retryAssetUpload/);
+  const preview = fs.readFileSync(
+    path.join(repoRoot, 'apps/web/src/components/VideoPreviewStudio.tsx'),
+    'utf8',
+  );
+  assert.doesNotMatch(app, /准备素材（形象图/);
+  assert.doesNotMatch(preview, /最终成片合成导出/);
+  assert.match(preview, /data-testid="step4-tab-avatars"/);
+  assert.match(preview, /data-testid="step4-tab-voices"/);
+  assert.match(preview, /data-testid="step4-open-folder-btn"/);
 });
 
 test('V-107 / F-03: kind and detected media family must agree', () => {

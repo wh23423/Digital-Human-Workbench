@@ -1208,12 +1208,26 @@ export interface ProjectAvatarClipOutput {
   createdAt: string;
 }
 
+export interface ProjectVoiceClipOutput {
+  id: string;
+  name: string;
+  mimeType: string;
+  previewUrl: string;
+  localPath: string;
+  exists: boolean;
+  durationMs: number | null;
+  sizeBytes: number;
+  createdAt: string;
+}
+
 export interface ProjectOutputsResponse {
   renders: ProjectRenderOutput[];
   avatarClips: ProjectAvatarClipOutput[];
+  voiceClips?: ProjectVoiceClipOutput[];
   storageDirs: {
     rendersDir: string;
     avatarsDir: string;
+    narrationsDir?: string;
     storageRoot?: string;
   };
 }
@@ -1226,10 +1240,13 @@ export async function getLatestDraft(projectId: string) {
   }>(`/api/video-projects/${encodeURIComponent(projectId)}/drafts/latest`);
 }
 
-export function buildStorageDownloadHref(url: string, filename: string): string {
-  const safeName = filename.toLowerCase().endsWith('.mp4')
-    ? filename
-    : `${filename.replace(/\.[^.]+$/, '')}.mp4`;
+export function buildStorageDownloadHref(
+  url: string,
+  filename: string,
+  defaultExt = '.mp4',
+): string {
+  const hasExt = /\.[a-z0-9]{2,5}$/i.test(filename);
+  const safeName = hasExt ? filename : `${filename}${defaultExt}`;
   const sep = url.includes('?') ? '&' : '?';
   return `${url}${sep}download=1&filename=${encodeURIComponent(safeName)}`;
 }
@@ -1241,18 +1258,20 @@ export async function listProjectOutputs(projectId: string) {
 }
 
 export async function openLocalFolder(
-  target: 'renders' | 'avatars' | 'avatar-profiles' | 'assets' | 'storage',
+  target: 'renders' | 'avatars' | 'narrations' | 'avatar-profiles' | 'assets' | 'storage',
   projectId = 'proj_default',
+  assetId?: string,
 ) {
   return jsonFetch<{
     opened: boolean;
     projectId: string;
     target: string;
+    assetId?: string;
     relativePath: string;
   }>('/api/workbench/open-folder', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ target, projectId }),
+    body: JSON.stringify({ target, projectId, ...(assetId ? { assetId } : {}) }),
   });
 }
 

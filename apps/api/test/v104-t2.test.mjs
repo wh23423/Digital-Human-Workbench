@@ -172,6 +172,21 @@ test('V-205: open-folder requires a real project resource and hides absolute pat
   assert.equal(opened.data.path, undefined);
   assert.equal(opened.text.includes(config.storageDir), false);
   assert.doesNotMatch(opened.text, /\/home\/|\/tmp\/|[A-Za-z]:\\/);
+
+  const openedNarrations = await apiJson('/api/workbench/open-folder', {
+    method: 'POST',
+    body: JSON.stringify({ projectId: 'proj_default', target: 'narrations' }),
+  });
+  assert.equal(openedNarrations.status, 200, openedNarrations.text);
+  assert.equal(openedNarrations.data.opened, true);
+  assert.equal(openedNarrations.data.relativePath, 'projects/proj_default/narrations');
+  assert.doesNotMatch(openedNarrations.text, /\/home\/|\/tmp\/|[A-Za-z]:\\/);
+
+  const outputs = await apiJson('/api/video-projects/proj_default/outputs');
+  assert.equal(outputs.status, 200, outputs.text);
+  assert.ok(Array.isArray(outputs.data.voiceClips));
+  assert.equal(outputs.data.storageDirs.narrationsDir, 'projects/proj_default/narrations');
+  assert.doesNotMatch(outputs.text, /\/home\/|\/tmp\/|[A-Za-z]:\\/);
 });
 
 test('V-204: SQLite errors and bad MCP limits stay out of the response', async () => {

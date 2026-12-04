@@ -3866,7 +3866,7 @@ button.asset-tile.selected {
 
 .step3-metrics-row {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px;
 }
 
@@ -5340,12 +5340,77 @@ button.asset-tile.selected {
   flex-wrap: wrap;
 }
 
-/* Step 4: Generated Video Preview & Delivery Studio (Remotion-free) */
+/* Step 4: Generated Voice & Digital Human Preview Studio */
 .vprev-head-actions {
   display: inline-flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.vprev-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 14px;
+}
+
+.vprev-mode-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px;
+  border-radius: 12px;
+  background: rgba(6, 15, 30, 0.78);
+  border: 1px solid rgba(148, 210, 255, 0.16);
+}
+
+.vprev-mode-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 14px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--ink-muted);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: color 0.15s ease, background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.vprev-mode-tab:hover {
+  color: var(--ink);
+  background: rgba(14, 34, 62, 0.55);
+}
+
+.vprev-mode-tab.is-active {
+  color: var(--ink);
+  background: linear-gradient(145deg, rgba(14, 165, 233, 0.24), rgba(11, 31, 58, 0.92));
+  border-color: rgba(56, 189, 248, 0.45);
+}
+
+.vprev-tab-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 20px;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  background: rgba(148, 210, 255, 0.12);
+  color: var(--ink-secondary);
+}
+
+.vprev-mode-tab.is-active .vprev-tab-count {
+  background: rgba(56, 189, 248, 0.24);
+  color: #e0f2fe;
 }
 
 .vprev-live-banner {
@@ -5403,6 +5468,66 @@ button.asset-tile.selected {
   justify-content: center;
   min-height: 360px;
   max-height: 450px;
+}
+
+.vprev-monitor.is-audio {
+  background: radial-gradient(circle at 50% 24%, rgba(14, 165, 233, 0.16), rgba(4, 12, 26, 0.96) 72%);
+  min-height: 260px;
+  padding: 22px 18px;
+}
+
+.vprev-audio-console {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  text-align: center;
+}
+
+.vprev-audio-glyph {
+  width: 64px;
+  height: 64px;
+  border-radius: 18px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #7dd3fc;
+  background: rgba(14, 165, 233, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.34);
+}
+
+.vprev-audio-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vprev-audio-dur {
+  font-size: 12px;
+  color: var(--ink-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.vprev-audio-player {
+  width: 100%;
+  height: 40px;
+  margin-top: 4px;
+}
+
+.output-item-card.is-audio-row {
+  grid-template-columns: 1fr;
+}
+
+.output-item-audio {
+  width: 100%;
+  height: 36px;
+  margin: 6px 0;
 }
 
 .vprev-video {

@@ -11,7 +11,7 @@ export interface OutputsDrawerProps {
   open: boolean;
   projectId: string;
   outputs: ProjectOutputsResponse | null;
-  initialTab?: 'renders' | 'avatars';
+  initialTab?: 'avatars' | 'voices';
   onClose: () => void;
   onRefresh: () => Promise<void> | void;
 }
@@ -43,7 +43,7 @@ export const OutputsDrawer: React.FC<OutputsDrawerProps> = ({
   onClose,
   onRefresh,
 }) => {
-  const [tab, setTab] = useState<'renders' | 'avatars'>(initialTab);
+  const [tab, setTab] = useState<'avatars' | 'voices'>(initialTab);
   const [notice, setNotice] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
@@ -70,16 +70,19 @@ export const OutputsDrawer: React.FC<OutputsDrawerProps> = ({
   const drawerRef = useDrawerFocusTrap(open);
   if (!open) return null;
 
-  const renders = outputs?.renders ?? [];
   const avatarClips = (outputs?.avatarClips ?? []).filter(
     (c) =>
       c.mimeType?.startsWith('video/') ||
       /\.(mp4|webm|mov|mkv)$/i.test(c.name || c.localPath || ''),
   );
+  const voiceClips = outputs?.voiceClips ?? [];
 
-  const handleOpenFolder = async (target: 'renders' | 'avatars' | 'storage') => {
+  const handleOpenFolder = async (
+    target: 'avatars' | 'narrations',
+    assetId?: string,
+  ) => {
     try {
-      const res = await openLocalFolder(target, projectId);
+      const res = await openLocalFolder(target, projectId, assetId);
       setNotice(`已在系统文件管理器中打开：${res.relativePath}`);
     } catch (err) {
       setNotice(`打开目录失败：${formatApiError(err)}`);
@@ -115,8 +118,7 @@ export const OutputsDrawer: React.FC<OutputsDrawerProps> = ({
             <div>
               <h2>生成成品中心</h2>
               <div className="muted" style={{ fontSize: 12 }}>
-                数字人口播视频（{avatarClips.length}）
-                {renders.length > 0 ? ` · 历史归档成片（${renders.length}）` : ''}
+                数字人视频（{avatarClips.length}）· 生成语音（{voiceClips.length}）
               </div>
             </div>
           </div>
@@ -145,25 +147,23 @@ export const OutputsDrawer: React.FC<OutputsDrawerProps> = ({
                 className={tab === 'avatars' ? 'active' : ''}
                 onClick={() => setTab('avatars')}
               >
-                数字人口播视频 ({avatarClips.length})
+                数字人视频 ({avatarClips.length})
               </button>
-              {renders.length > 0 ? (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={tab === 'renders'}
-                  className={tab === 'renders' ? 'active' : ''}
-                  onClick={() => setTab('renders')}
-                >
-                  历史归档成片 ({renders.length})
-                </button>
-              ) : null}
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === 'voices'}
+                className={tab === 'voices' ? 'active' : ''}
+                onClick={() => setTab('voices')}
+              >
+                生成语音 ({voiceClips.length})
+              </button>
             </div>
 
             <button
               type="button"
               className="btn-glass btn-sm"
-              onClick={() => handleOpenFolder(tab === 'renders' ? 'renders' : 'avatars')}
+              onClick={() => void handleOpenFolder(tab === 'voices' ? 'narrations' : 'avatars')}
             >
               打开本地文件夹 ↗
             </button>
@@ -185,19 +185,23 @@ export const OutputsDrawer: React.FC<OutputsDrawerProps> = ({
           {tab === 'avatars' ? (
             avatarClips.length === 0 ? (
               <div className="avatar-empty-state">
-                暂无生成的数字人口播视频。请在步骤 3 点击「一键生成数字人口播」。
+                暂无生成的数字人视频。请在步骤 3 点击「一键生成数字人口播」。
               </div>
             ) : (
               <div className="outputs-list">
                 {avatarClips.map((clip) => (
                   <div key={clip.id} className="output-item-card">
                     <div className="output-item-video">
-                      <video
-                        src={clip.previewUrl}
-                        controls
-                        playsInline
-                        preload="none"
-                      />
+                      {clip.exists ? (
+                        <video
+                          src={clip.previewUrl}
+                          controls
+                          playsInline
+                          preload="none"
+                        />
+                      ) : (
+                        <div className="muted">本地文件不存在</div>
+                      )}
                     </div>
                     <div className="output-item-meta">
                       <div className="output-item-head">
@@ -218,98 +222,92 @@ export const OutputsDrawer: React.FC<OutputsDrawerProps> = ({
                         <code>{clip.localPath}</code>
                       </div>
                       <div className="output-item-actions">
-                        <a
-                          className="btn-glow btn-xs"
-                          href={buildStorageDownloadHref(
-                            clip.previewUrl,
-                            `${clip.name.replace(/\.mp4$/i, '')}.mp4`,
-                          )}
-                          download={`${clip.name.replace(/\.mp4$/i, '')}.mp4`}
-                        >
-                          下载视频
-                        </a>
-                        <a
-                          className="btn-glass btn-xs"
-                          href={clip.previewUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                        >
-                          新窗口播放 ↗
-                        </a>
                         <button
                           type="button"
-                          className="btn-ghost btn-xs"
-                          onClick={() => handleOpenFolder('avatars')}
+                          className="btn-glow btn-xs"
+                          onClick={() => void handleOpenFolder('avatars', clip.id)}
                         >
-                          定位文件夹
+                          在文件夹中打开
                         </button>
+                        {clip.exists ? (
+                          <>
+                            <a
+                              className="btn-glass btn-xs"
+                              href={buildStorageDownloadHref(
+                                clip.previewUrl,
+                                `${clip.name.replace(/\.mp4$/i, '')}.mp4`,
+                                '.mp4',
+                              )}
+                              download={`${clip.name.replace(/\.mp4$/i, '')}.mp4`}
+                            >
+                              下载视频
+                            </a>
+                            <a
+                              className="btn-ghost btn-xs"
+                              href={clip.previewUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                            >
+                              新窗口播放 ↗
+                            </a>
+                          </>
+                        ) : null}
                       </div>
                     </div>
                   </div>
                 ))}
               </div>
             )
-          ) : renders.length === 0 ? (
+          ) : voiceClips.length === 0 ? (
             <div className="avatar-empty-state">
-              暂无历史归档成片。
+              暂无生成的语音。请在步骤 2「Breeze TTS 2 语音工作室」合成口播语音。
             </div>
           ) : (
             <div className="outputs-list">
-              {renders.map((r) => (
-                <div key={r.jobId} className="output-item-card">
-                  <div className="output-item-video">
-                    {r.exists ? (
-                      <video
-                        src={r.downloadUrl}
+              {voiceClips.map((voice) => (
+                <div key={voice.id} className="output-item-card is-audio-row">
+                  <div className="output-item-meta">
+                    <div className="output-item-head">
+                      <strong title={voice.name}>{voice.name}</strong>
+                      <span className="muted">{formatTime(voice.createdAt)}</span>
+                    </div>
+                    <div className="output-item-sub muted">
+                      <span>{voice.id}</span>
+                      {voice.durationMs ? (
+                        <span> · {(voice.durationMs / 1000).toFixed(2)}s</span>
+                      ) : null}
+                      <span> · {formatBytes(voice.sizeBytes)}</span>
+                    </div>
+                    {voice.exists ? (
+                      <audio
+                        src={voice.previewUrl}
                         controls
-                        playsInline
-                        preload="metadata"
+                        preload="none"
+                        className="output-item-audio"
                       />
                     ) : (
                       <div className="muted">本地文件不存在</div>
                     )}
-                  </div>
-                  <div className="output-item-meta">
-                    <div className="output-item-head">
-                      <strong>
-                        完整成片 MP4
-                        {r.draftRevision ? ` · Revision #${r.draftRevision}` : ''}
-                      </strong>
-                      <span className="muted">{formatTime(r.createdAt)}</span>
-                    </div>
-                    <div className="output-item-sub muted">
-                      <span>{r.jobId}</span>
-                      <span> · {formatBytes(r.sizeBytes)}</span>
-                    </div>
                     <div className="output-item-path">
-                      <code>{r.localPath}</code>
+                      <code>{voice.localPath}</code>
                     </div>
                     <div className="output-item-actions">
-                      <a
-                        className="btn-glow btn-xs"
-                        href={buildStorageDownloadHref(
-                          r.downloadUrl,
-                          `digital-human-rev${r.draftRevision ?? 'out'}.mp4`,
-                        )}
-                        download={`digital-human-rev${r.draftRevision ?? 'out'}.mp4`}
-                      >
-                        下载成片 MP4
-                      </a>
-                      <a
-                        className="btn-glass btn-xs"
-                        href={r.downloadUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                      >
-                        新窗口播放 ↗
-                      </a>
                       <button
                         type="button"
-                        className="btn-ghost btn-xs"
-                        onClick={() => handleOpenFolder('renders')}
+                        className="btn-glow btn-xs"
+                        onClick={() => void handleOpenFolder('narrations', voice.id)}
                       >
-                        定位文件夹
+                        在文件夹中打开
                       </button>
+                      {voice.exists ? (
+                        <a
+                          className="btn-glass btn-xs"
+                          href={buildStorageDownloadHref(voice.previewUrl, voice.name, '.wav')}
+                          download={voice.name}
+                        >
+                          下载语音
+                        </a>
+                      ) : null}
                     </div>
                   </div>
                 </div>

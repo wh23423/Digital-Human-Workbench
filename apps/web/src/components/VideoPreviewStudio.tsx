@@ -1,9 +1,8 @@
-import React, { useMemo, useState } from 'react';
-import type { DraftRecord, JobRecord } from '@dh/shared';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   type AvatarClipsProgress,
   type ProjectAvatarClipOutput,
-  type ProjectRenderOutput,
+  type ProjectVoiceClipOutput,
   buildStorageDownloadHref,
   formatApiError,
   openLocalFolder,
@@ -12,23 +11,20 @@ import {
 export interface VideoPreviewStudioProps {
   projectId: string;
   clips: ProjectAvatarClipOutput[];
-  renderedOutputs?: ProjectRenderOutput[];
+  voiceClips: ProjectVoiceClipOutput[];
   selectedClipId: string | null;
   onSelectClip: (clipId: string) => void;
+  selectedVoiceId: string | null;
+  onSelectVoice: (voiceId: string) => void;
+  onUseVoiceInStep3: (voiceId: string) => void;
+  onGoToVoiceStudio: () => void;
   avatarGenProgress: AvatarClipsProgress | null;
   avatarElapsedSec: number;
   canGenerate: boolean;
   busy: string | null;
   onGenerate: () => void;
-  draft?: DraftRecord | null;
-  timelineDirty?: boolean;
-  renderJob?: JobRecord | null;
-  renderDownloadUrl?: string | null;
-  renderError?: string | null;
-  workerOnline?: boolean;
-  onSubmitRender?: () => void;
   onRefresh: () => Promise<void> | void;
-  onOpenOutputsCenter: () => void;
+  onOpenOutputsCenter: (tab: 'avatars' | 'voices') => void;
 }
 
 function formatBytes(bytes: number): string {
@@ -51,10 +47,19 @@ function formatTime(iso: string): string {
 }
 
 function formatAspect(width: number | null, height: number | null): string {
-  if (!width || !height) return '视频成片';
+  if (!width || !height) return '数字人视频';
   if (height > width) return '9:16 竖屏';
   if (width > height) return '16:9 横屏';
   return '1:1 方形';
+}
+
+function formatAudioFormat(mimeType: string, name: string): string {
+  const lower = (name || mimeType || '').toLowerCase();
+  if (lower.includes('wav')) return 'WAV 音频';
+  if (lower.includes('mp3') || lower.includes('mpeg')) return 'MP3 音频';
+  if (lower.includes('m4a') || lower.includes('mp4')) return 'M4A 音频';
+  if (lower.includes('ogg')) return 'OGG 音频';
+  return '口播语音';
 }
 
 const IconDownload: React.FC = () => (
@@ -106,35 +111,70 @@ const IconVideo: React.FC = () => (
   </svg>
 );
 
+const IconWaveform: React.FC<{ size?: number }> = ({ size = 18 }) => (
+  <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" aria-hidden="true">
+    <path d="M4 10v4" />
+    <path d="M8 7v10" />
+    <path d="M12 4v16" />
+    <path d="M16 7v10" />
+    <path d="M20 10v4" />
+  </svg>
+);
+
 export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
   projectId,
   clips,
-  renderedOutputs = [],
+  voiceClips,
   selectedClipId,
   onSelectClip,
+  selectedVoiceId,
+  onSelectVoice,
+  onUseVoiceInStep3,
+  onGoToVoiceStudio,
   avatarGenProgress,
   avatarElapsedSec,
   canGenerate,
   busy,
   onGenerate,
-  draft,
-  timelineDirty = false,
-  renderJob,
-  renderDownloadUrl,
-  renderError,
-  workerOnline = true,
-  onSubmitRender,
   onRefresh,
   onOpenOutputsCenter,
 }) => {
+  const [activeTab, setActiveTab] = useState<'avatars' | 'voices'>(() =>
+    clips.length === 0 && voiceClips.length > 0 ? 'voices' : 'avatars',
+  );
+  const [userPickedTab, setUserPickedTab] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [folderNotice, setFolderNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    setFolderNotice(null);
+    setUserPickedTab(false);
+  }, [projectId]);
+
+  useEffect(() => {
+    if (userPickedTab) return;
+    if (clips.length > 0) {
+      setActiveTab('avatars');
+    } else if (voiceClips.length > 0) {
+      setActiveTab('voices');
+    }
+  }, [clips.length, voiceClips.length, userPickedTab]);
 
   const activeClip = useMemo(() => {
     if (clips.length === 0) return null;
     return clips.find((c) => c.id === selectedClipId) ?? clips[0];
   }, [clips, selectedClipId]);
+
+  const activeVoice = useMemo(() => {
+    if (voiceClips.length === 0) return null;
+    return voiceClips.find((v) => v.id === selectedVoiceId) ?? voiceClips[0];
+  }, [voiceClips, selectedVoiceId]);
+
+  const handleSelectTab = (tab: 'avatars' | 'voices') => {
+    setUserPickedTab(true);
+    setActiveTab(tab);
+  };
 
   const handleRefresh = async () => {
     setRefreshing(true);
@@ -145,21 +185,24 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
     }
   };
 
-  const handleOpenFolder = async () => {
+  const handleOpenFolder = async (
+    target: 'avatars' | 'narrations',
+    assetId?: string,
+  ) => {
     try {
-      const res = await openLocalFolder('avatars', projectId);
-      setFolderNotice(`已打开本地目录：${res.relativePath}`);
+      const res = await openLocalFolder(target, projectId, assetId);
+      setFolderNotice(`已在文件夹中打开：${res.relativePath}`);
     } catch (err) {
-      setFolderNotice(`打开目录失败：${formatApiError(err)}`);
+      setFolderNotice(`打开文件夹失败：${formatApiError(err)}`);
     }
   };
 
-  const handleCopyPath = async (clip: ProjectAvatarClipOutput) => {
+  const handleCopyPath = async (id: string, localPath: string) => {
     try {
-      await navigator.clipboard.writeText(clip.localPath);
-      setCopiedId(clip.id);
+      await navigator.clipboard.writeText(localPath);
+      setCopiedId(id);
       window.setTimeout(() => {
-        setCopiedId((cur) => (cur === clip.id ? null : cur));
+        setCopiedId((cur) => (cur === id ? null : cur));
       }, 1800);
     } catch {
       // ignore clipboard errors
@@ -167,17 +210,13 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
   };
 
   const isRunning = avatarGenProgress?.status === 'running';
-  const isRendering =
-    renderJob?.status === 'queued' || renderJob?.status === 'running';
-  const renderPct = Math.round((renderJob?.progress ?? 0) * 100);
-  const latestRender = renderedOutputs[0] ?? null;
 
   return (
     <section className="glass-card" id="step4-video-preview">
       <div className="card-head">
         <h2>
           <span className="step-num">4</span>
-          视频生成预览与成片交付
+          生成语音与数字人预览
         </h2>
         <div className="vprev-head-actions">
           {isRunning ? (
@@ -187,7 +226,7 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
             </span>
           ) : (
             <span className="glass-pill">
-              {clips.length > 0 ? `共 ${clips.length} 条成片` : '待生成'}
+              视频 {clips.length} · 语音 {voiceClips.length}
             </span>
           )}
 
@@ -204,12 +243,55 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
           <button
             type="button"
             className="btn-glass btn-sm"
-            onClick={() => void handleOpenFolder()}
+            data-testid="step4-open-folder-btn"
+            onClick={() =>
+              void handleOpenFolder(
+                activeTab === 'voices' ? 'narrations' : 'avatars',
+                activeTab === 'voices' ? activeVoice?.id : activeClip?.id,
+              )
+            }
           >
             <IconFolder />
-            本地目录
+            打开目录
           </button>
         </div>
+      </div>
+
+      <div className="vprev-toolbar">
+        <div className="vprev-mode-tabs" role="tablist" aria-label="切换预览内容">
+          <button
+            type="button"
+            role="tab"
+            data-testid="step4-tab-avatars"
+            aria-selected={activeTab === 'avatars'}
+            className={`vprev-mode-tab ${activeTab === 'avatars' ? 'is-active' : ''}`}
+            onClick={() => handleSelectTab('avatars')}
+          >
+            <IconVideo />
+            <span>数字人视频</span>
+            <span className="vprev-tab-count">{clips.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            data-testid="step4-tab-voices"
+            aria-selected={activeTab === 'voices'}
+            className={`vprev-mode-tab ${activeTab === 'voices' ? 'is-active' : ''}`}
+            onClick={() => handleSelectTab('voices')}
+          >
+            <IconWaveform size={15} />
+            <span>生成语音</span>
+            <span className="vprev-tab-count">{voiceClips.length}</span>
+          </button>
+        </div>
+
+        <button
+          type="button"
+          className="btn-ghost btn-sm"
+          onClick={() => onOpenOutputsCenter(activeTab)}
+        >
+          查看全部历史产物 ({clips.length + voiceClips.length})
+        </button>
       </div>
 
       {isRunning ? (
@@ -246,102 +328,186 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
         </div>
       ) : null}
 
-      {/* F-11: Final Remotion Render & Subtitle/B-roll/Music Export Bar */}
-      <div
-        className="vprev-live-banner"
-        style={{ marginBottom: 14 }}
-        data-testid="step4-render-bar"
-      >
-        <div className="vprev-live-row" style={{ alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-            <strong>最终成片合成导出（烧录字幕 / B-roll 混剪 / 配乐）</strong>
-            <span className="muted" style={{ fontSize: 12 }}>
-              {draft
-                ? `当前草稿版本 Rev.${draft.revision}${timelineDirty ? '（有未保存的字幕/配乐改动，导出时将自动保存）' : ''}`
-                : '请先在步骤 3 生成草稿或数字人口播后再导出最终成片'}
-              {!workerOnline
-                ? '。渲染工作进程未在线，导出按钮已禁用，请先启动 render-worker 或使用包含渲染进程的便携包。'
-                : ''}
-            </span>
-          </div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            {onSubmitRender ? (
-              <button
-                type="button"
-                className="btn-glow btn-sm"
-                data-testid="step4-submit-render-btn"
-                disabled={Boolean(busy) || !draft || isRendering || !workerOnline}
-                title={
-                  workerOnline
-                    ? '把当前草稿合成为最终成片'
-                    : '渲染工作进程未在线，请先启动 render-worker'
-                }
-                onClick={onSubmitRender}
-              >
-                {isRendering
-                  ? `渲染中 ${renderPct}%...`
-                  : timelineDirty
-                    ? '保存并导出最终成片'
-                    : '合成并导出最终成片'}
-              </button>
-            ) : null}
-            {renderDownloadUrl || latestRender?.downloadUrl ? (
-              <a
-                className="btn-glow btn-glow-success btn-sm"
-                data-testid="step4-render-download-link"
-                href={buildStorageDownloadHref(
-                  renderDownloadUrl || latestRender!.downloadUrl,
-                  `final_render_${projectId}.mp4`,
-                )}
-                download={`final_render_${projectId}.mp4`}
-              >
-                <IconDownload />
-                下载最终成片
-              </a>
-            ) : null}
-          </div>
-        </div>
-        {isRendering ? (
-          <>
-            <div className="avatar-progress-track" style={{ marginTop: 8 }}>
-              <div
-                className="avatar-progress-fill"
-                style={{ width: `${Math.max(4, renderPct)}%` }}
-              />
+      {activeTab === 'avatars' ? (
+        activeClip ? (
+          <div className="vprev-stage">
+            <div className="vprev-monitor">
+              {activeClip.exists ? (
+                <video
+                  key={activeClip.id}
+                  src={activeClip.previewUrl}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  className="vprev-video"
+                />
+              ) : (
+                <div className="vprev-missing">
+                  <span>本地视频文件已移动或删除</span>
+                  <code>{activeClip.localPath}</code>
+                </div>
+              )}
             </div>
-            <div className="vprev-live-detail">
-              任务 {renderJob?.id} · 阶段：{renderJob?.stage || renderJob?.status} · {renderPct}%
-            </div>
-          </>
-        ) : null}
-        {renderJob?.status === 'succeeded' ? (
-          <div className="vprev-live-detail" style={{ color: 'var(--ok, #34d399)', marginTop: 6 }}>
-            最终成片已渲染完成（任务 {renderJob.id}），包含已保存的字幕、B-roll 与配乐。
-          </div>
-        ) : null}
-        {renderError ? (
-          <div className="vprev-live-detail" style={{ color: 'var(--danger, #f87171)', marginTop: 6 }}>
-            渲染失败：{renderError}
-          </div>
-        ) : null}
-      </div>
 
-      {activeClip ? (
+            <div className="vprev-inspector">
+              <div className="vprev-active-header">
+                <div className="vprev-active-title-row">
+                  <strong title={activeClip.name}>{activeClip.name}</strong>
+                  <span className="vprev-active-time">{formatTime(activeClip.createdAt)}</span>
+                </div>
+                <div className="vprev-spec-strip">
+                  <span className="vprev-spec-pill">
+                    {formatAspect(activeClip.width, activeClip.height)}
+                  </span>
+                  {activeClip.width && activeClip.height ? (
+                    <span className="vprev-spec-pill">
+                      {activeClip.width}×{activeClip.height}
+                    </span>
+                  ) : null}
+                  {activeClip.durationMs ? (
+                    <span className="vprev-spec-pill">
+                      {(activeClip.durationMs / 1000).toFixed(2)}s
+                    </span>
+                  ) : null}
+                  <span className="vprev-spec-pill">{formatBytes(activeClip.sizeBytes)}</span>
+                </div>
+              </div>
+
+              <div className="vprev-path-box">
+                <code title={activeClip.localPath}>{activeClip.localPath}</code>
+                <button
+                  type="button"
+                  className="vprev-copy-btn"
+                  onClick={() => void handleCopyPath(activeClip.id, activeClip.localPath)}
+                  title="复制本地文件路径"
+                >
+                  {copiedId === activeClip.id ? <IconCheck /> : <IconCopy />}
+                  {copiedId === activeClip.id ? '已复制' : '复制路径'}
+                </button>
+              </div>
+
+              <div className="vprev-action-row">
+                <button
+                  type="button"
+                  className="btn-glow btn-sm"
+                  onClick={() => void handleOpenFolder('avatars', activeClip.id)}
+                >
+                  <IconFolder />
+                  在文件夹中打开
+                </button>
+                {activeClip.exists ? (
+                  <>
+                    <a
+                      className="btn-glow btn-glow-success btn-sm"
+                      href={buildStorageDownloadHref(
+                        activeClip.previewUrl,
+                        `${activeClip.name.replace(/\.mp4$/i, '')}.mp4`,
+                        '.mp4',
+                      )}
+                      download={`${activeClip.name.replace(/\.mp4$/i, '')}.mp4`}
+                    >
+                      <IconDownload />
+                      下载 MP4
+                    </a>
+                    <a
+                      className="btn-glass btn-sm"
+                      href={activeClip.previewUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                    >
+                      <IconExternal />
+                      新窗口播放
+                    </a>
+                  </>
+                ) : null}
+              </div>
+
+              <div className="vprev-playlist">
+                <div className="vprev-playlist-head">
+                  <span>已生成数字人视频</span>
+                  <span className="muted">点击切换预览</span>
+                </div>
+                <div className="vprev-playlist-items" role="listbox" aria-label="已生成数字人视频列表">
+                  {clips.map((clip, idx) => {
+                    const selected = clip.id === activeClip.id;
+                    return (
+                      <button
+                        key={clip.id}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        className={`vprev-clip-row ${selected ? 'is-selected' : ''}`}
+                        onClick={() => onSelectClip(clip.id)}
+                      >
+                        <span className="vprev-clip-index">#{clips.length - idx}</span>
+                        <div className="vprev-clip-info">
+                          <span className="vprev-clip-name">{clip.name}</span>
+                          <span className="vprev-clip-sub">
+                            {clip.durationMs ? `${(clip.durationMs / 1000).toFixed(1)}s` : '—'}
+                            {clip.width && clip.height ? ` · ${clip.width}×${clip.height}` : ''}
+                            {' · '}
+                            {formatTime(clip.createdAt)}
+                          </span>
+                        </div>
+                        {selected ? (
+                          <span className="vprev-clip-badge">预览中</span>
+                        ) : null}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="vprev-empty">
+            <div className="vprev-empty-icon">
+              <IconVideo />
+            </div>
+            <div className="vprev-empty-copy">
+              <strong>暂无可预览的数字人视频</strong>
+              <span>
+                在步骤 3 选定形象与语音并点击「一键生成数字人口播」，生成的视频会自动出现在这里供预览、下载或在文件夹中打开。
+              </span>
+            </div>
+            <button
+              type="button"
+              className="btn-glow btn-sm"
+              disabled={Boolean(busy) || !canGenerate}
+              onClick={onGenerate}
+            >
+              立即生成首条视频
+            </button>
+          </div>
+        )
+      ) : activeVoice ? (
         <div className="vprev-stage">
-          <div className="vprev-monitor">
-            {activeClip.exists ? (
-              <video
-                key={activeClip.id}
-                src={activeClip.previewUrl}
-                controls
-                playsInline
-                preload="metadata"
-                className="vprev-video"
-              />
+          <div className="vprev-monitor is-audio">
+            {activeVoice.exists ? (
+              <div className="vprev-audio-console">
+                <div className="vprev-audio-glyph" aria-hidden="true">
+                  <IconWaveform size={34} />
+                </div>
+                <div className="vprev-audio-title" title={activeVoice.name}>
+                  {activeVoice.name}
+                </div>
+                <div className="vprev-audio-dur">
+                  {activeVoice.durationMs
+                    ? `${(activeVoice.durationMs / 1000).toFixed(2)} 秒`
+                    : '已就绪'}
+                </div>
+                <audio
+                  key={activeVoice.id}
+                  src={activeVoice.previewUrl}
+                  controls
+                  preload="metadata"
+                  className="vprev-audio-player"
+                />
+              </div>
             ) : (
               <div className="vprev-missing">
-                <span>本地视频文件已移动或删除</span>
-                <code>{activeClip.localPath}</code>
+                <span>本地语音文件已移动或删除</span>
+                <code>{activeVoice.localPath}</code>
               </div>
             )}
           </div>
@@ -349,103 +515,93 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
           <div className="vprev-inspector">
             <div className="vprev-active-header">
               <div className="vprev-active-title-row">
-                <strong title={activeClip.name}>{activeClip.name}</strong>
-                <span className="vprev-active-time">{formatTime(activeClip.createdAt)}</span>
+                <strong title={activeVoice.name}>{activeVoice.name}</strong>
+                <span className="vprev-active-time">{formatTime(activeVoice.createdAt)}</span>
               </div>
               <div className="vprev-spec-strip">
                 <span className="vprev-spec-pill">
-                  {formatAspect(activeClip.width, activeClip.height)}
+                  {formatAudioFormat(activeVoice.mimeType, activeVoice.name)}
                 </span>
-                {activeClip.width && activeClip.height ? (
+                {activeVoice.durationMs ? (
                   <span className="vprev-spec-pill">
-                    {activeClip.width}×{activeClip.height}
+                    {(activeVoice.durationMs / 1000).toFixed(2)}s
                   </span>
                 ) : null}
-                {activeClip.durationMs ? (
-                  <span className="vprev-spec-pill">
-                    {(activeClip.durationMs / 1000).toFixed(2)}s
-                  </span>
-                ) : null}
-                <span className="vprev-spec-pill">{formatBytes(activeClip.sizeBytes)}</span>
+                <span className="vprev-spec-pill">{formatBytes(activeVoice.sizeBytes)}</span>
               </div>
             </div>
 
             <div className="vprev-path-box">
-              <code title={activeClip.localPath}>{activeClip.localPath}</code>
+              <code title={activeVoice.localPath}>{activeVoice.localPath}</code>
               <button
                 type="button"
                 className="vprev-copy-btn"
-                onClick={() => void handleCopyPath(activeClip)}
+                onClick={() => void handleCopyPath(activeVoice.id, activeVoice.localPath)}
                 title="复制本地文件路径"
               >
-                {copiedId === activeClip.id ? <IconCheck /> : <IconCopy />}
-                {copiedId === activeClip.id ? '已复制' : '复制路径'}
+                {copiedId === activeVoice.id ? <IconCheck /> : <IconCopy />}
+                {copiedId === activeVoice.id ? '已复制' : '复制路径'}
               </button>
             </div>
 
             <div className="vprev-action-row">
-              {activeClip.exists ? (
-                <>
-                  <a
-                    className="btn-glow btn-glow-success btn-sm"
-                    href={buildStorageDownloadHref(
-                      activeClip.previewUrl,
-                      `${activeClip.name.replace(/\.mp4$/i, '')}.mp4`,
-                    )}
-                    download={`${activeClip.name.replace(/\.mp4$/i, '')}.mp4`}
-                  >
-                    <IconDownload />
-                    下载 MP4 成片
-                  </a>
-                  <a
-                    className="btn-glass btn-sm"
-                    href={activeClip.previewUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                  >
-                    <IconExternal />
-                    新窗口播放
-                  </a>
-                </>
+              <button
+                type="button"
+                className="btn-glow btn-sm"
+                onClick={() => void handleOpenFolder('narrations', activeVoice.id)}
+              >
+                <IconFolder />
+                在文件夹中打开
+              </button>
+              {activeVoice.exists ? (
+                <a
+                  className="btn-glow btn-glow-success btn-sm"
+                  href={buildStorageDownloadHref(activeVoice.previewUrl, activeVoice.name, '.wav')}
+                  download={activeVoice.name}
+                >
+                  <IconDownload />
+                  下载语音
+                </a>
               ) : null}
               <button
                 type="button"
                 className="btn-glass btn-sm"
-                onClick={onOpenOutputsCenter}
+                onClick={() => onUseVoiceInStep3(activeVoice.id)}
               >
-                全部成品 ({clips.length})
+                用于步骤 3 生成数字人
               </button>
             </div>
 
             <div className="vprev-playlist">
               <div className="vprev-playlist-head">
-                <span>已生成视频列表</span>
-                <span className="muted">点击切换预览</span>
+                <span>已生成语音列表</span>
+                <span className="muted">点击切换试听</span>
               </div>
-              <div className="vprev-playlist-items" role="listbox" aria-label="已生成数字人视频列表">
-                {clips.map((clip, idx) => {
-                  const selected = clip.id === activeClip.id;
+              <div className="vprev-playlist-items" role="listbox" aria-label="已生成语音列表">
+                {voiceClips.map((voice, idx) => {
+                  const selected = voice.id === activeVoice.id;
                   return (
                     <button
-                      key={clip.id}
+                      key={voice.id}
                       type="button"
                       role="option"
                       aria-selected={selected}
                       className={`vprev-clip-row ${selected ? 'is-selected' : ''}`}
-                      onClick={() => onSelectClip(clip.id)}
+                      onClick={() => onSelectVoice(voice.id)}
                     >
-                      <span className="vprev-clip-index">#{clips.length - idx}</span>
+                      <span className="vprev-clip-index">#{voiceClips.length - idx}</span>
                       <div className="vprev-clip-info">
-                        <span className="vprev-clip-name">{clip.name}</span>
+                        <span className="vprev-clip-name">{voice.name}</span>
                         <span className="vprev-clip-sub">
-                          {clip.durationMs ? `${(clip.durationMs / 1000).toFixed(1)}s` : '—'}
-                          {clip.width && clip.height ? ` · ${clip.width}×${clip.height}` : ''}
+                          {voice.durationMs ? `${(voice.durationMs / 1000).toFixed(1)}s` : '—'}
                           {' · '}
-                          {formatTime(clip.createdAt)}
+                          {formatBytes(voice.sizeBytes)}
+                          {' · '}
+                          {formatTime(voice.createdAt)}
                         </span>
                       </div>
                       {selected ? (
-                        <span className="vprev-clip-badge">预览中</span>
+                        <span className="vprev-clip-badge">试听中</span>
                       ) : null}
                     </button>
                   );
@@ -457,21 +613,20 @@ export const VideoPreviewStudio: React.FC<VideoPreviewStudioProps> = ({
       ) : (
         <div className="vprev-empty">
           <div className="vprev-empty-icon">
-            <IconVideo />
+            <IconWaveform />
           </div>
           <div className="vprev-empty-copy">
-            <strong>暂无可预览的数字人视频</strong>
+            <strong>暂无可预览的生成语音</strong>
             <span>
-              在步骤 3 选定形象与语音并点击「一键生成数字人口播」，成片会自动出现在这里供播放、核对与下载。
+              在步骤 2「Breeze TTS 2 语音工作室」输入台词并合成口播，生成的音频会自动出现在这里供试听、下载或在文件夹中打开。
             </span>
           </div>
           <button
             type="button"
             className="btn-glow btn-sm"
-            disabled={Boolean(busy) || !canGenerate}
-            onClick={onGenerate}
+            onClick={onGoToVoiceStudio}
           >
-            立即生成首条视频
+            前往步骤 2 生成语音
           </button>
         </div>
       )}

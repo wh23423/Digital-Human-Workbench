@@ -1599,17 +1599,43 @@ workbenchRouter.get('/video-projects/:projectId/outputs', (req, res) => {
     };
   });
 
+  const voiceRows = db
+    .prepare(
+      `SELECT * FROM assets
+       WHERE project_id = ? AND kind = 'narration' AND status = 'ready'
+       ORDER BY created_at DESC LIMIT 60`,
+    )
+    .all(projectId) as Record<string, unknown>[];
+
+  const voiceClips = voiceRows.map((row) => {
+    const asset = mapAssetRow(row);
+    const localPath = resolveStoragePath(asset.storageKey);
+    return {
+      id: asset.id,
+      name: asset.name,
+      mimeType: asset.mimeType,
+      previewUrl: createDownloadUrl(asset.storageKey, 3600),
+      localPath: asset.storageKey,
+      exists: fs.existsSync(localPath),
+      durationMs: asset.durationMs ?? null,
+      sizeBytes: asset.sizeBytes,
+      createdAt: asset.createdAt,
+    };
+  });
+
   res.json({
     renders,
     avatarClips,
+    voiceClips,
     storageDirs: {
       rendersDir: `projects/${projectId}/renders`,
       avatarsDir: `projects/${projectId}/avatars`,
+      narrationsDir: `projects/${projectId}/narrations`,
     },
   });
 });
 
-const PROJECT_FOLDER_TARGETS = new Set(['renders', 'avatars', 'assets']);
+const PROJECT_FOLDER_TARGETS = new Set(['renders', 'avatars', 'narrations', 'assets']);
 
 function resolveProjectFolder(
   projectId: string,
@@ -1642,21 +1668,64 @@ function resolveProjectFolder(
 }
 
 workbenchRouter.post('/workbench/open-folder', async (req, res) => {
-  const target = String(req.body?.target || 'renders');
+  const target = String(req.body?.target || 'avatars');
   const projectId = String(req.body?.projectId || 'proj_default').trim();
-  const resolved = resolveProjectFolder(projectId, target);
-  if (!resolved.ok) {
-    res.status(resolved.status).json({ code: resolved.code, error: resolved.error });
-    return;
+  const assetId = typeof req.body?.assetId === 'string' ? req.body.assetId.trim() : '';
+
+  let relativePath = '';
+  let openPath = '';
+  let selectFile = false;
+
+  if (assetId) {
+    if (!/^[a-zA-Z0-9_-]+$/.test(projectId)) {
+      res.status(400).json({ code: 'INVALID_PROJECT_ID', error: '项目编号格式不正确' });
+      return;
+    }
+    const project = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId);
+    if (!project) {
+      res.status(404).json({ code: 'PROJECT_NOT_FOUND', error: '找不到这个项目' });
+      return;
+    }
+    const row = db
+      .prepare('SELECT storage_key FROM assets WHERE id = ? AND project_id = ?')
+      .get(assetId, projectId) as { storage_key?: string } | undefined;
+    if (!row?.storage_key) {
+      res.status(404).json({ code: 'ASSET_NOT_FOUND', error: '找不到对应的本地文件' });
+      return;
+    }
+    const storageRoot = path.resolve(config.storageDir);
+    const absFile = path.resolve(storageRoot, row.storage_key);
+    if (absFile !== storageRoot && !absFile.startsWith(storageRoot + path.sep)) {
+      res.status(400).json({ code: 'INVALID_TARGET', error: '目标路径不合法' });
+      return;
+    }
+    relativePath = row.storage_key;
+    if (fs.existsSync(absFile)) {
+      openPath = absFile;
+      selectFile = true;
+    } else {
+      const parentDir = path.dirname(absFile);
+      fs.mkdirSync(parentDir, { recursive: true });
+      openPath = parentDir;
+    }
+  } else {
+    const resolved = resolveProjectFolder(projectId, target);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ code: resolved.code, error: resolved.error });
+      return;
+    }
+    fs.mkdirSync(resolved.absolutePath, { recursive: true });
+    relativePath = resolved.relativePath;
+    openPath = resolved.absolutePath;
   }
 
-  fs.mkdirSync(resolved.absolutePath, { recursive: true });
   if (process.env.DHW_SKIP_OPEN_FOLDER === '1') {
     res.json({
       opened: true,
       projectId,
       target,
-      relativePath: resolved.relativePath,
+      ...(assetId ? { assetId } : {}),
+      relativePath,
     });
     return;
   }
@@ -1667,7 +1736,14 @@ workbenchRouter.post('/workbench/open-folder', async (req, res) => {
         : process.platform === 'darwin'
           ? 'open'
           : 'xdg-open';
-    const child = spawn(cmd, [resolved.absolutePath], {
+    const args = selectFile
+      ? process.platform === 'win32'
+        ? ['/select,', openPath]
+        : process.platform === 'darwin'
+          ? ['-R', openPath]
+          : [path.dirname(openPath)]
+      : [openPath];
+    const child = spawn(cmd, args, {
       detached: true,
       stdio: 'ignore',
     });
@@ -1682,7 +1758,8 @@ workbenchRouter.post('/workbench/open-folder', async (req, res) => {
       opened: true,
       projectId,
       target,
-      relativePath: resolved.relativePath,
+      ...(assetId ? { assetId } : {}),
+      relativePath,
     });
   } catch (err) {
     console.error('[workbench/open-folder] Spawn failed:', err);
