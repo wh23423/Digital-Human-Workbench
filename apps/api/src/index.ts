@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import cors from 'cors';
 import express from 'express';
-import { config } from './config.js';
+import { computeInstanceId, config } from './config.js';
 import './db.js';
 import { startMetricsCollector } from './metrics.js';
 import { agentMcpApiRouter, mcpRouter } from './mcp/server.js';
@@ -146,10 +146,13 @@ export function createApp(): express.Express {
   );
   app.use(express.json({ limit: '10mb' }));
 
+  const instanceId = computeInstanceId();
+
   app.get('/health', (_req, res) => {
     res.json({
       ok: true,
-      version: '1.0.4',
+      version: '1.0.5',
+      instanceId,
       workerOnline: isWorkerOnline(),
       ffmpegAvailable: isMediaToolchainAvailable(),
     });

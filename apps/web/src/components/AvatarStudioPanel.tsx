@@ -141,6 +141,7 @@ export const AvatarStudioPanel: React.FC<AvatarStudioPanelProps> = ({
   const [lookFiles, setLookFiles] = useState<File[]>([]);
   const [lookPreviews, setLookPreviews] = useState<string[]>([]);
   const [voiceFile, setVoiceFile] = useState<File | null>(null);
+  const [extraVoiceFiles, setExtraVoiceFiles] = useState<File[]>([]);
   const [voicePreview, setVoicePreview] = useState<string | null>(null);
   const [createVoiceAssetId, setCreateVoiceAssetId] = useState('');
   const [voiceRefText, setVoiceRefText] = useState('');
@@ -248,11 +249,31 @@ export const AvatarStudioPanel: React.FC<AvatarStudioPanelProps> = ({
   };
 
   const handleVoiceFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+    const allFiles = Array.from(e.target.files ?? []);
+    if (allFiles.length === 0) return;
+    const chosen = allFiles.slice(0, 3);
     setCreateVoiceAssetId('');
-    setVoiceFile(file);
-    setVoicePreview(URL.createObjectURL(file));
+    // Prefer 'chat' / S2 as primary avatar voice when user selects 3 Kaikou scene files
+    const primaryIdx = Math.max(
+      0,
+      chosen.findIndex((f) => /chat|s2|日常|聊天/i.test(f.name)),
+    );
+    const primary = chosen[primaryIdx];
+    const extras = chosen.filter((_, idx) => idx !== primaryIdx);
+    setVoiceFile(primary);
+    setExtraVoiceFiles(extras);
+    setVoicePreview(URL.createObjectURL(primary));
+    if (allFiles.length > 3) {
+      setBanner({
+        tone: 'info',
+        text: `最多支持一次选择 3 段情景参考音频，已自动选取前 3 段（共选择 ${allFiles.length} 段）。`,
+      });
+    } else if (chosen.length > 1) {
+      setBanner({
+        tone: 'info',
+        text: `已选 ${chosen.length} 段情景参考音频：主参考「${primary.name}」将绑定至形象，全部 ${chosen.length} 段均会上传至素材库供声音克隆盲听使用。`,
+      });
+    }
     e.target.value = '';
   };
 
@@ -299,6 +320,7 @@ export const AvatarStudioPanel: React.FC<AvatarStudioPanelProps> = ({
     setLookFiles([]);
     setLookPreviews([]);
     setVoiceFile(null);
+    setExtraVoiceFiles([]);
     setVoicePreview(null);
     setCreateVoiceAssetId('');
     setVoiceRefText('');
@@ -336,9 +358,13 @@ export const AvatarStudioPanel: React.FC<AvatarStudioPanelProps> = ({
 
       let voiceAssetId: string | null = createVoiceAssetId || null;
       if (voiceFile) {
-        setSubmitStage('正在上传参考人声音频...');
+        setSubmitStage('正在上传主参考人声音频...');
         const up = await uploadAssetFile(projectId, 'audio', voiceFile);
         voiceAssetId = up.id;
+      }
+      for (let i = 0; i < extraVoiceFiles.length; i += 1) {
+        setSubmitStage(`正在上传额外情景参考音频 (${i + 1}/${extraVoiceFiles.length})...`);
+        await uploadAssetFile(projectId, 'audio', extraVoiceFiles[i]);
       }
 
       setSubmitStage(
@@ -701,18 +727,21 @@ export const AvatarStudioPanel: React.FC<AvatarStudioPanelProps> = ({
                 <input
                   type="file"
                   accept="audio/wav,audio/mpeg,audio/mp3,audio/x-m4a,audio/*"
+                  multiple
                   onChange={handleVoiceFileChange}
                   disabled={submitting}
                 />
                 <div className="avatar-slot-placeholder">
-                  <strong>参考人声音频（可选）</strong>
-                  <span>5–30 秒清晰干声，或直接选下方已做好音色</span>
+                  <strong>参考人声音频（可选 · 支持多选 3 段）</strong>
+                  <span>5–30 秒清晰干声，可一次选 3 段情景音频或直接选下方音色</span>
                   <span className="muted">
                     {voiceFile
-                      ? voiceFile.name
+                      ? extraVoiceFiles.length > 0
+                        ? `已选 ${1 + extraVoiceFiles.length} 段（主：${voiceFile.name}）`
+                        : voiceFile.name
                       : createVoiceAssetId
                         ? `已选音色：${savedVoices.find((v) => v.refAssetId === createVoiceAssetId)?.name ?? '已保存音色'}`
-                        : 'WAV / MP3 / M4A'}
+                        : 'WAV / MP3 / M4A（支持多选）'}
                   </span>
                 </div>
               </label>

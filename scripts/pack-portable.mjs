@@ -9,7 +9,7 @@ const repoRoot = path.resolve(__dirname, '..');
 const outBase = path.join(repoRoot, 'dist-portable');
 const bundleName = 'DigitalHumanWorkbench-win64';
 const bundleDir = path.join(outBase, bundleName);
-const zipName = 'DigitalHumanWorkbench-v1.0.4-win64-portable.zip';
+const zipName = 'DigitalHumanWorkbench-v1.0.5-win64-portable.zip';
 const zipPath = path.join(outBase, zipName);
 
 function findHostBinary(tool) {
@@ -199,7 +199,7 @@ if (fs.existsSync(envExample)) {
 fs.writeFileSync(
   path.join(bundleDir, 'README-QUICKSTART.txt'),
   [
-    '数字人工作台 · Windows 绿色便携版 (v1.0.4)',
+    '数字人工作台 · Windows 绿色便携版 (v1.0.5)',
     '==========================================',
     '1. 请先将整个压缩包解压到任意可写目录（如 D:\\DigitalHumanWorkbench 或桌面文件夹），不要直接在压缩包内双击运行。',
     '2. 双击「DigitalHumanWorkbench.exe」即可启动（已内置 Node.js、FFmpeg/FFprobe、后端 API、渲染工作进程与前端界面，无需单独安装 Node.js 或 FFmpeg）。',

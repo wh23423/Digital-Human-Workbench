@@ -124,7 +124,7 @@ const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
   '2024-11-05',
 ] as const;
 const MCP_SERVER_NAME = 'digital-human-workbench-mcp';
-const MCP_SERVER_VERSION = '1.0.4';
+const MCP_SERVER_VERSION = '1.0.5';
 const MCP_SESSION_TTL_MS = 30 * 60 * 1000;
 const MCP_MAX_SESSIONS = 100;
 const MCP_MAX_SSE_CLIENTS = 20;

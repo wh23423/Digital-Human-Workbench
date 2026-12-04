@@ -8,6 +8,8 @@ import {
   formatApiError,
   getBreezeDeployPreflight,
   getBreezeDeployStatus,
+  rescanBreezeLocal,
+  setBreezeLocalPaths,
   startBreezeLocalDeploy,
 } from '../api.js';
 
@@ -47,6 +49,9 @@ export const BreezeLocalDeployModal: React.FC<BreezeLocalDeployModalProps> = ({
   const [ackConfirmed, setAckConfirmed] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [customModelDir, setCustomModelDir] = useState('');
+  const [rescanning, setRescanning] = useState(false);
+  const [pathNotice, setPathNotice] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<'confirm' | 'progress'>('confirm');
   const logBoxRef = useRef<HTMLPreElement | null>(null);
   const prevStatusRef = useRef<string | null>(null);
@@ -143,6 +148,45 @@ export const BreezeLocalDeployModal: React.FC<BreezeLocalDeployModalProps> = ({
       setDeployState(next);
     } catch (err) {
       setError(formatApiError(err));
+    }
+  };
+
+  const handleRescanLocal = async () => {
+    setRescanning(true);
+    setError(null);
+    setPathNotice(null);
+    try {
+      const st = await rescanBreezeLocal();
+      await loadPreflightAndStatus();
+      onDeployCompleted?.();
+      setPathNotice(
+        st.modelDownloaded
+          ? `已自动识别到本地 Breeze 模型权重：${st.modelDir || ''}`
+          : '未在常见目录或 HuggingFace 缓存中发现完整模型权重，可手动填写已有权重目录。',
+      );
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setRescanning(false);
+    }
+  };
+
+  const handleApplyCustomModelDir = async () => {
+    const trimmed = customModelDir.trim();
+    if (!trimmed) return;
+    setRescanning(true);
+    setError(null);
+    setPathNotice(null);
+    try {
+      const st = await setBreezeLocalPaths({ breezeModelDir: trimmed });
+      setCustomModelDir('');
+      await loadPreflightAndStatus();
+      onDeployCompleted?.();
+      setPathNotice(`已绑定本地模型目录：${st.modelDir || trimmed}`);
+    } catch (err) {
+      setError(formatApiError(err));
+    } finally {
+      setRescanning(false);
     }
   };
 
@@ -345,6 +389,39 @@ export const BreezeLocalDeployModal: React.FC<BreezeLocalDeployModalProps> = ({
                         <span>权重目录：<code>{preflight.paths.breezeModelDir}</code></span>
                         <span>全程支持断点续传与幂等跳过，中断后重新点击可接着下载。</span>
                       </div>
+
+                      <div className="breeze-custom-path-row" style={{ display: 'flex', gap: 8, marginTop: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+                        <input
+                          type="text"
+                          className="glass-input"
+                          style={{ flex: 1, minWidth: 220, fontSize: 12 }}
+                          placeholder="已有 Breeze-TTS-2 模型目录？粘贴本地绝对路径（如 E:\DigitalHumanRuntime\models\Breeze-TTS-2）..."
+                          value={customModelDir}
+                          onChange={(e) => setCustomModelDir(e.target.value)}
+                          disabled={rescanning}
+                        />
+                        <button
+                          type="button"
+                          className="btn-glass btn-xs"
+                          disabled={rescanning || !customModelDir.trim()}
+                          onClick={() => void handleApplyCustomModelDir()}
+                        >
+                          绑定模型目录
+                        </button>
+                        <button
+                          type="button"
+                          className="btn-ghost btn-xs"
+                          disabled={rescanning}
+                          onClick={() => void handleRescanLocal()}
+                        >
+                          {rescanning ? '扫描中...' : '重新扫描本机模型'}
+                        </button>
+                      </div>
+                      {pathNotice ? (
+                        <div className="muted" style={{ fontSize: 12, marginTop: 6, color: '#7dd3fc' }}>
+                          {pathNotice}
+                        </div>
+                      ) : null}
                     </div>
 
                     <label className="breeze-deploy-ack">

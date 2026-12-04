@@ -6,6 +6,12 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { config } from './config.js';
 import { db } from './db.js';
+import { isBreezeModelComplete } from './providers/breeze-deployer.js';
+import {
+  REQUIRED_DSP_PACKAGES,
+  detectBestPython,
+  probePythonVersionOnly,
+} from './python-runtime.js';
 import { isWorkerOnline } from './routes/internal.js';
 import { loadOrCreateLocalSecrets } from './security.js';
 
@@ -17,7 +23,8 @@ export type EnvRepairAction =
   | 'runtime-dirs'
   | 'secrets'
   | 'ffmpeg'
-  | 'chromium';
+  | 'chromium'
+  | 'python-dsp';
 
 export interface EnvCheckItem {
   key: string;
@@ -60,7 +67,7 @@ function getAppVersion(): string {
   } catch {
     // ignore
   }
-  return '1.0.4';
+  return '1.0.5';
 }
 
 function parseSemver(v: string): [number, number, number] {
@@ -301,22 +308,61 @@ export async function runEnvDoctorCheck(): Promise<EnvDoctorReport> {
     repairAction: 'chromium',
   });
 
-  // 7. Optional Python / Kaikou DSP audio refinement (K-04)
-  const pyBin = process.platform === 'win32' ? 'python' : 'python3';
-  const pyProbe = await probeBinaryVersion(pyBin);
-  const fallbackPyProbe =
-    !pyProbe.ok && process.platform !== 'win32' ? await probeBinaryVersion('python') : null;
-  const effectivePy = pyProbe.ok ? pyProbe : fallbackPyProbe?.ok ? fallbackPyProbe : pyProbe;
+  // 7. Local Breeze TTS 2 Model & Virtual Environment
+  const breezeSrcReady = fs.existsSync(config.breezeDir);
+  const breezePyExists = fs.existsSync(config.breezePython);
+  const breezeModelReady = isBreezeModelComplete(config.breezeModelDir);
+  const breezeAllReady = breezeSrcReady && breezePyExists && breezeModelReady;
+  const breezePyProbe = breezePyExists
+    ? await probePythonVersionOnly(config.breezePython)
+    : { ok: false, version: '' };
+  items.push({
+    key: 'breeze_local_model',
+    label: 'Breeze TTS 2 本地模型与虚拟环境（可选）',
+    status: breezeAllReady ? 'pass' : 'warn',
+    current: breezeAllReady
+      ? `已就绪${breezePyProbe.ok ? ` (${breezePyProbe.version})` : ''}`
+      : breezeSrcReady || breezeModelReady || breezePyExists
+        ? `部分就绪（源码:${breezeSrcReady ? '有' : '缺'} / 虚拟环境:${breezePyExists ? '有' : '缺'} / 权重:${breezeModelReady ? '完整' : '缺'}）`
+        : '未部署（云端 Breeze 语音不受影响）',
+    required: '可选 · 仅本机 NVIDIA GPU 离线合成需要',
+    detail: breezeAllReady
+      ? `模型路径：${config.breezeModelDir} · Python：${config.breezePython}`
+      : `检测目录：${config.breezeModelDir}（如需本机推理，可在步骤 2「本机 GPU 工作台」一键部署或重新扫描本地模型）。`,
+    repairable: false,
+  });
+
+  // 8. Optional Python / Kaikou DSP audio refinement (K-04)
+  const pyInfo = await detectBestPython({
+    breezePython: config.breezePython,
+    preferDspReady: true,
+  });
+  const pyReady = Boolean(pyInfo && pyInfo.supported && pyInfo.dspReady);
+  const pySourceTag =
+    pyInfo?.source === 'breeze-venv'
+      ? ' (Breeze 虚拟环境)'
+      : pyInfo?.source === 'env'
+        ? ' (PYTHON_BIN)'
+        : '';
   items.push({
     key: 'python_kaikou_dsp',
     label: 'Python 音质精修环境（可选）',
-    status: effectivePy.ok ? 'pass' : 'warn',
-    current: effectivePy.ok ? `已检测到 ${effectivePy.version}` : '未检测到 Python',
-    required: '可选 · 仅参考音频降噪精修需要（pip install librosa pyloudnorm soundfile scipy）',
-    detail: effectivePy.ok
-      ? '如使用参考音频精修，请确保已安装 librosa、pyloudnorm、soundfile、scipy。'
-      : '未安装 Python 不影响云端语音合成、克隆与视频生成；如需本地音质精修请安装 Python 3.10–3.12 及上述依赖。',
-    repairable: false,
+    status: pyReady ? 'pass' : 'warn',
+    current: !pyInfo
+      ? '未检测到 Python'
+      : pyReady
+        ? `Python ${pyInfo.version}${pySourceTag} · DSP 依赖齐备`
+        : !pyInfo.supported
+          ? `检测到 Python ${pyInfo.version}（建议 3.10–3.12）`
+          : `Python ${pyInfo.version}${pySourceTag} · 缺少 ${pyInfo.missingDspPackages.join(' / ')}`,
+    required: `可选 · 参考音频降噪精修需要（${REQUIRED_DSP_PACKAGES.join(' / ')}）`,
+    detail: !pyInfo
+      ? '未安装 Python 不影响云端语音合成、克隆与视频生成（也可直接跳过精修使用现成参考音频）；点击「安装 / 修复」可尝试通过 winget 安装 Python 3.12 及依赖。'
+      : pyReady
+        ? `解释器路径：${pyInfo.executable}（已就绪：${REQUIRED_DSP_PACKAGES.join('、')}${pyInfo.wpeSupported ? '、nara_wpe' : ''}）`
+        : `解释器路径：${pyInfo.executable}；点击「安装 / 修复」将自动安装缺失依赖（${pyInfo.missingDspPackages.join(' ')}）。`,
+    repairable: !pyReady && (Boolean(pyInfo) || process.platform === 'win32'),
+    repairAction: 'python-dsp',
   });
 
   const passCount = items.filter((i) => i.status === 'pass').length;
@@ -514,6 +560,99 @@ async function repairChromium(logs: string[]): Promise<void> {
   logs.push('[chromium] 渲染浏览器安装完成');
 }
 
+async function repairPythonDsp(logs: string[], allowInstallPython: boolean): Promise<void> {
+  let pyInfo = await detectBestPython({
+    breezePython: config.breezePython,
+    preferDspReady: true,
+  });
+
+  if (pyInfo && pyInfo.supported && pyInfo.dspReady) {
+    logs.push(`[python-dsp] Python ${pyInfo.version} 及全部 DSP 依赖已就绪：${pyInfo.executable}`);
+    return;
+  }
+
+  if (!pyInfo) {
+    if (!allowInstallPython) {
+      logs.push(
+        '[python-dsp] 未检测到 Python（可选组件，不影响云端功能）；如需本地音质精修请单独点击该项「安装 / 修复」或手动安装 Python 3.12。',
+      );
+      return;
+    }
+    if (process.platform !== 'win32') {
+      logs.push('[python-dsp] 请先通过系统包管理器安装 Python 3.10–3.12 后重试。');
+      return;
+    }
+    logs.push('[python-dsp] 未检测到 Python，正在尝试通过 winget 安装 Python 3.12...');
+    try {
+      await execFileAsync(
+        'winget',
+        [
+          'install',
+          '--id',
+          'Python.Python.3.12',
+          '-e',
+          '--accept-source-agreements',
+          '--accept-package-agreements',
+          '--silent',
+        ],
+        { timeout: 240_000, windowsHide: true },
+      );
+      logs.push('[python-dsp] winget 安装 Python 3.12 完成，正在重新检测...');
+      pyInfo = await detectBestPython({
+        breezePython: config.breezePython,
+        preferDspReady: true,
+      });
+    } catch (err) {
+      logs.push(
+        `[python-dsp] winget 自动安装未成功（${err instanceof Error ? err.message : String(err)}），请从 https://www.python.org/downloads/ 手动安装 Python 3.12（勾选 Add python.exe to PATH）。`,
+      );
+      return;
+    }
+  }
+
+  if (!pyInfo) {
+    logs.push('[python-dsp] 仍未检测到 Python 可执行文件，如刚完成安装请重启工作台后再试。');
+    return;
+  }
+
+  const missing = pyInfo.missingDspPackages;
+  if (missing.length === 0) {
+    logs.push(`[python-dsp] Python ${pyInfo.version} 所需依赖已全部就绪。`);
+    return;
+  }
+
+  logs.push(
+    `[python-dsp] 正在为 ${pyInfo.executable} 安装缺失依赖：${missing.join(', ')}（优先清华镜像）...`,
+  );
+  const tsinghuaArgs = [
+    ...pyInfo.argsPrefix,
+    '-m',
+    'pip',
+    'install',
+    '--disable-pip-version-check',
+    '-i',
+    'https://pypi.tuna.tsinghua.edu.cn/simple',
+    '--trusted-host',
+    'pypi.tuna.tsinghua.edu.cn',
+    ...missing,
+  ];
+  try {
+    await execFileAsync(pyInfo.command, tsinghuaArgs, {
+      timeout: 300_000,
+      windowsHide: true,
+    });
+    logs.push(`[python-dsp] 依赖安装完成：${missing.join(', ')}`);
+  } catch {
+    logs.push('[python-dsp] 清华源安装失败，正在回退官方 PyPI 重试...');
+    await execFileAsync(
+      pyInfo.command,
+      [...pyInfo.argsPrefix, '-m', 'pip', 'install', '--disable-pip-version-check', ...missing],
+      { timeout: 300_000, windowsHide: true },
+    );
+    logs.push(`[python-dsp] 官方 PyPI 依赖安装完成：${missing.join(', ')}`);
+  }
+}
+
 export async function runEnvDoctorRepair(
   action: EnvRepairAction,
 ): Promise<EnvRepairResult> {
@@ -543,6 +682,11 @@ export async function runEnvDoctorRepair(
       if (hasSetup && !findChromiumInDir(config.browsersDir)) {
         await repairChromium(logs);
       }
+    }
+    if (action === 'python-dsp') {
+      await repairPythonDsp(logs, true);
+    } else if (action === 'all') {
+      await repairPythonDsp(logs, false);
     }
   } catch (err) {
     ok = false;

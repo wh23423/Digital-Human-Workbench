@@ -179,6 +179,12 @@ try {
 }
 
 try {
+  db.exec(`ALTER TABLE saved_voices ADD COLUMN scene_refs_json TEXT NOT NULL DEFAULT '[]'`);
+} catch {
+  // column already exists
+}
+
+try {
   db.exec(`ALTER TABLE jobs ADD COLUMN stall_reclaims INTEGER NOT NULL DEFAULT 0`);
 } catch {
   // column already exists

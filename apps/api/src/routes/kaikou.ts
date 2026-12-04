@@ -18,7 +18,9 @@ import {
 import { getBreezeStatus } from '../providers/breeze-manager.js';
 import { updateAvatarProfile } from '../providers/avatar-profiles.js';
 import { generateNarrationAudio } from '../providers/tts.js';
+import { buildPythonCandidates, detectBestPython } from '../python-runtime.js';
 import { createDownloadUrl, resolveStoragePath } from '../storage.js';
+import { createZipBuffer, extractZipBuffer } from '../zip-util.js';
 import { mapAssetRow } from './workbench.js';
 
 const execFileAsync = promisify(execFile);
@@ -50,21 +52,31 @@ function getKaikouDspScript(): string {
   return path.join(config.repoRoot, 'apps/api/scripts/kaikou_dsp.py');
 }
 
-function getPythonCandidates(): string[] {
-  const envPy = process.env.PYTHON_BIN?.trim();
-  const base = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
-  return envPy ? [envPy, ...base] : base;
-}
-
 async function runKaikouDsp<T>(args: string[]): Promise<T> {
   const script = getKaikouDspScript();
+  const preferred = await detectBestPython({
+    breezePython: config.breezePython,
+    preferDspReady: true,
+  });
+  const candidates = preferred
+    ? [
+        { command: preferred.command, argsPrefix: preferred.argsPrefix },
+        ...buildPythonCandidates(config.breezePython),
+      ]
+    : buildPythonCandidates(config.breezePython);
+
   let lastErr: unknown;
-  for (const pyBin of getPythonCandidates()) {
+  for (const cand of candidates) {
     try {
-      const { stdout } = await execFileAsync(pyBin, [script, ...args], {
-        maxBuffer: 4 * 1024 * 1024,
-        timeout: 120_000,
-      });
+      const { stdout } = await execFileAsync(
+        cand.command,
+        [...cand.argsPrefix, script, ...args],
+        {
+          maxBuffer: 4 * 1024 * 1024,
+          timeout: 120_000,
+          windowsHide: true,
+        },
+      );
       const lines = stdout
         .split(/\r?\n/)
         .map((l) => l.trim())
@@ -585,6 +597,46 @@ kaikouRouter.get('/voices', (req, res) => {
           | Record<string, unknown>
           | undefined)
       : undefined;
+    let rawSceneRefs: Array<{
+      sceneKey: string;
+      label: string;
+      refAssetId: string;
+      refText: string;
+      auditionAssetId?: string | null;
+      breezeCloudVoiceId?: string | null;
+    }> = [];
+    try {
+      const parsedRefs = JSON.parse(String(r.scene_refs_json || '[]'));
+      if (Array.isArray(parsedRefs)) {
+        rawSceneRefs = parsedRefs;
+      }
+    } catch {
+      rawSceneRefs = [];
+    }
+    const sceneRefs = rawSceneRefs
+      .filter((s) => s && typeof s.refAssetId === 'string' && s.refAssetId)
+      .map((s) => {
+        const sRefRow = db
+          .prepare('SELECT * FROM assets WHERE id = ?')
+          .get(s.refAssetId) as Record<string, unknown> | undefined;
+        const sAudRow = s.auditionAssetId
+          ? (db.prepare('SELECT * FROM assets WHERE id = ?').get(s.auditionAssetId) as
+              | Record<string, unknown>
+              | undefined)
+          : undefined;
+        return {
+          sceneKey: String(s.sceneKey || 'custom'),
+          label: String(s.label || '参考音'),
+          refAssetId: String(s.refAssetId),
+          refText: String(s.refText || ''),
+          refAudioUrl: sRefRow ? createDownloadUrl(mapAssetRow(sRefRow).storageKey, 3600) : null,
+          auditionAssetId: s.auditionAssetId ? String(s.auditionAssetId) : null,
+          auditionAudioUrl: sAudRow
+            ? createDownloadUrl(mapAssetRow(sAudRow).storageKey, 3600)
+            : null,
+          breezeCloudVoiceId: s.breezeCloudVoiceId ? String(s.breezeCloudVoiceId) : null,
+        };
+      });
     return {
       id: String(r.id),
       projectId: String(r.project_id),
@@ -601,11 +653,21 @@ kaikouRouter.get('/voices', (req, res) => {
         : null,
       avatarProfileId: r.avatar_profile_id ? String(r.avatar_profile_id) : null,
       breezeCloudVoiceId: r.breeze_cloud_voice_id ? String(r.breeze_cloud_voice_id) : null,
+      sceneRefs,
       createdAt: String(r.created_at),
     };
   });
 
   res.json({ voices });
+});
+
+const sceneRefInputSchema = z.object({
+  sceneKey: z.string().trim().min(1).max(40),
+  label: z.string().trim().min(1).max(40),
+  refAssetId: z.string().trim().min(1),
+  refText: z.string().trim().min(1),
+  auditionAssetId: z.string().trim().min(1).nullable().optional(),
+  breezeCloudVoiceId: z.string().trim().min(1).nullable().optional(),
 });
 
 const saveVoiceSchema = z.object({
@@ -618,6 +680,7 @@ const saveVoiceSchema = z.object({
   avatarProfileId: z.string().trim().min(1).nullable().optional(),
   breezeCloudVoiceId: z.string().trim().min(1).nullable().optional(),
   discardCloudVoiceIds: z.array(z.string().trim().min(1)).max(10).optional(),
+  sceneRefs: z.array(sceneRefInputSchema).max(5).optional(),
 });
 
 kaikouRouter.post('/voices', async (req, res) => {
@@ -657,11 +720,25 @@ kaikouRouter.post('/voices', async (req, res) => {
     const id = `voc_${crypto.randomUUID().slice(0, 12)}`;
     const now = new Date().toISOString();
 
+    const normalizedSceneRefs =
+      d.sceneRefs && d.sceneRefs.length > 0
+        ? d.sceneRefs
+        : [
+            {
+              sceneKey: 'default',
+              label: d.sceneLabel || '主参考',
+              refAssetId: d.refAssetId,
+              refText: d.refText,
+              auditionAssetId: d.auditionAssetId ?? null,
+              breezeCloudVoiceId: d.breezeCloudVoiceId ?? null,
+            },
+          ];
+
     db.prepare(
       `INSERT INTO saved_voices (
         id, project_id, name, scene_label, ref_asset_id, ref_text,
-        audition_asset_id, avatar_profile_id, breeze_cloud_voice_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        audition_asset_id, avatar_profile_id, breeze_cloud_voice_id, scene_refs_json, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     ).run(
       id,
       d.projectId,
@@ -672,6 +749,7 @@ kaikouRouter.post('/voices', async (req, res) => {
       d.auditionAssetId ?? null,
       d.avatarProfileId ?? null,
       d.breezeCloudVoiceId ?? null,
+      JSON.stringify(normalizedSceneRefs),
       now,
     );
 
@@ -724,6 +802,7 @@ kaikouRouter.post('/voices', async (req, res) => {
         auditionAssetId: d.auditionAssetId ?? null,
         avatarProfileId: d.avatarProfileId ?? null,
         breezeCloudVoiceId: d.breezeCloudVoiceId ?? null,
+        sceneRefs: normalizedSceneRefs,
         createdAt: now,
       },
       updatedProfile,
@@ -814,3 +893,403 @@ kaikouRouter.delete('/voices/:voiceId', async (req, res) => {
   }
   res.json({ deleted: true, cloudDeleted });
 });
+
+function sanitizeExportFilename(raw: string, fallback: string): string {
+  const cleaned = raw
+    .replace(/[\\/:*?"<>|\r\n\t]+/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 48);
+  return cleaned || fallback;
+}
+
+kaikouRouter.get('/voices/:voiceId/export', (req, res) => {
+  const row = db
+    .prepare('SELECT * FROM saved_voices WHERE id = ?')
+    .get(req.params.voiceId) as Record<string, unknown> | undefined;
+  if (!row) {
+    res.status(404).json({ error: '找不到指定的克隆音色' });
+    return;
+  }
+
+  const format = req.query.format === 'wav' ? 'wav' : 'zip';
+  const includeCloudId = req.query.includeCloudId === '1' || req.query.includeCloudId === 'true';
+  const voiceName = String(row.name || 'cloned_voice');
+  const safeBase = sanitizeExportFilename(voiceName, String(row.id));
+
+  const mainRefAssetRow = db
+    .prepare('SELECT * FROM assets WHERE id = ?')
+    .get(String(row.ref_asset_id)) as Record<string, unknown> | undefined;
+  if (!mainRefAssetRow) {
+    res.status(404).json({ error: '主参考音频素材记录缺失' });
+    return;
+  }
+  const mainRefAsset = mapAssetRow(mainRefAssetRow);
+  const mainRefPath = resolveStoragePath(mainRefAsset.storageKey);
+  if (!fs.existsSync(mainRefPath)) {
+    res.status(404).json({ error: '主参考音频文件在本地磁盘中不存在' });
+    return;
+  }
+
+  if (format === 'wav') {
+    const ext = path.extname(mainRefPath) || '.wav';
+    const fileName = `${safeBase}${ext}`;
+    res.setHeader('Content-Type', mainRefAsset.mimeType || 'audio/wav');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="voice${ext}"; filename*=UTF-8''${encodeURIComponent(fileName)}`,
+    );
+    res.sendFile(mainRefPath);
+    return;
+  }
+
+  // Build portable .dhvoice.zip containing all scene refs + transcripts + optional audition + manifest
+  let rawSceneRefs: Array<{
+    sceneKey: string;
+    label: string;
+    refAssetId: string;
+    refText: string;
+    auditionAssetId?: string | null;
+    breezeCloudVoiceId?: string | null;
+  }> = [];
+  try {
+    const parsed = JSON.parse(String(row.scene_refs_json || '[]'));
+    if (Array.isArray(parsed)) rawSceneRefs = parsed;
+  } catch {
+    rawSceneRefs = [];
+  }
+  if (rawSceneRefs.length === 0) {
+    rawSceneRefs = [
+      {
+        sceneKey: 'default',
+        label: String(row.scene_label || '主参考'),
+        refAssetId: String(row.ref_asset_id),
+        refText: String(row.ref_text || ''),
+        auditionAssetId: row.audition_asset_id ? String(row.audition_asset_id) : null,
+        breezeCloudVoiceId: row.breeze_cloud_voice_id ? String(row.breeze_cloud_voice_id) : null,
+      },
+    ];
+  }
+
+  const zipEntries: Array<{ name: string; data: Buffer; compress?: boolean }> = [];
+  const manifestScenes: Array<{
+    sceneKey: string;
+    label: string;
+    audioFile: string;
+    textFile: string;
+    refText: string;
+    isDefault: boolean;
+  }> = [];
+
+  const usedKeys = new Set<string>();
+  for (let i = 0; i < rawSceneRefs.length; i += 1) {
+    const sr = rawSceneRefs[i];
+    const assetRow = db
+      .prepare('SELECT * FROM assets WHERE id = ?')
+      .get(sr.refAssetId) as Record<string, unknown> | undefined;
+    if (!assetRow) continue;
+    const assetPath = resolveStoragePath(mapAssetRow(assetRow).storageKey);
+    if (!fs.existsSync(assetPath)) continue;
+
+    let sk = sanitizeExportFilename(sr.sceneKey || `scene_${i + 1}`, `scene_${i + 1}`);
+    if (usedKeys.has(sk)) sk = `${sk}_${i + 1}`;
+    usedKeys.add(sk);
+
+    const ext = path.extname(assetPath) || '.wav';
+    const audioEntry = `refs/${sk}/ref${ext}`;
+    const textEntry = `refs/${sk}/ref.txt`;
+
+    zipEntries.push({ name: audioEntry, data: fs.readFileSync(assetPath), compress: false });
+    zipEntries.push({ name: textEntry, data: Buffer.from(sr.refText || '', 'utf8'), compress: true });
+    manifestScenes.push({
+      sceneKey: sk,
+      label: sr.label || sk,
+      audioFile: audioEntry,
+      textFile: textEntry,
+      refText: sr.refText || '',
+      isDefault: sr.refAssetId === String(row.ref_asset_id),
+    });
+  }
+
+  if (manifestScenes.length === 0) {
+    res.status(404).json({ error: '该音色关联的参考音频文件已丢失，无法导出' });
+    return;
+  }
+
+  let auditionEntry: string | null = null;
+  if (row.audition_asset_id) {
+    const audRow = db
+      .prepare('SELECT * FROM assets WHERE id = ?')
+      .get(String(row.audition_asset_id)) as Record<string, unknown> | undefined;
+    if (audRow) {
+      const audPath = resolveStoragePath(mapAssetRow(audRow).storageKey);
+      if (fs.existsSync(audPath)) {
+        const ext = path.extname(audPath) || '.wav';
+        auditionEntry = `audition/preview${ext}`;
+        zipEntries.push({ name: auditionEntry, data: fs.readFileSync(audPath), compress: false });
+      }
+    }
+  }
+
+  const manifest = {
+    schemaVersion: 1,
+    format: 'dhvoice',
+    exportedAt: new Date().toISOString(),
+    name: voiceName,
+    sceneLabel: String(row.scene_label || ''),
+    refText: String(row.ref_text || ''),
+    ...(includeCloudId && row.breeze_cloud_voice_id
+      ? { breezeCloudVoiceId: String(row.breeze_cloud_voice_id) }
+      : {}),
+    recommendedParams: {
+      cfgScale: 4.0,
+      temperature: 0.85,
+      depthTemperature: 0.85,
+      repetitionPenalty: 1.1,
+    },
+    auditionFile: auditionEntry,
+    scenes: manifestScenes,
+  };
+
+  zipEntries.unshift({
+    name: 'voice-pack.json',
+    data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8'),
+    compress: true,
+  });
+  zipEntries.push({
+    name: 'README.txt',
+    data: Buffer.from(
+      [
+        `数字人工作台 · 便携克隆音色包 (${voiceName})`,
+        '==============================================',
+        '1. 本压缩包包含完整精修参考音频 (refs/*/ref.wav) 与对应逐字稿 (refs/*/ref.txt)。',
+        '2. 跨设备/重装工作台时，在步骤 2「我的音色库」点击「导入音色包」选择本 ZIP 即可一键恢复。',
+        '3. refs/ 下的音频与逐字稿也可直接用于 Breeze TTS 2 命令行、IndexTTS、CosyVoice、F5-TTS 等开源零样本克隆引擎。',
+        '',
+      ].join('\r\n'),
+      'utf8',
+    ),
+    compress: true,
+  });
+
+  const zipBuf = createZipBuffer(zipEntries);
+  const zipFileName = `${safeBase}.dhvoice.zip`;
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Length', String(zipBuf.length));
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="voice-pack.dhvoice.zip"; filename*=UTF-8''${encodeURIComponent(zipFileName)}`,
+  );
+  res.send(zipBuf);
+});
+
+const voicePackManifestSchema = z.object({
+  schemaVersion: z.number().int().min(1).max(10).default(1),
+  name: z.string().trim().min(1).max(60),
+  sceneLabel: z.string().trim().max(40).default('导入音色'),
+  refText: z.string().trim().optional(),
+  breezeCloudVoiceId: z.string().trim().max(120).nullable().optional(),
+  auditionFile: z.string().trim().nullable().optional(),
+  scenes: z
+    .array(
+      z.object({
+        sceneKey: z.string().trim().min(1).max(40),
+        label: z.string().trim().min(1).max(40),
+        audioFile: z.string().trim().min(1),
+        textFile: z.string().trim().optional(),
+        refText: z.string().trim().optional(),
+        isDefault: z.boolean().optional(),
+      }),
+    )
+    .min(1)
+    .max(5),
+});
+
+kaikouRouter.post(
+  '/voices/import',
+  express.raw({
+    type: ['application/zip', 'application/octet-stream', 'application/x-zip-compressed'],
+    limit: '100mb',
+  }),
+  async (req, res) => {
+    try {
+      const projectId = req.query.projectId ? String(req.query.projectId).trim() : 'proj_default';
+      const projectExists = db.prepare('SELECT id FROM projects WHERE id = ?').get(projectId);
+      if (!projectExists) {
+        res.status(404).json({ code: 'PROJECT_NOT_FOUND', error: `项目不存在：${projectId}` });
+        return;
+      }
+
+      const rawBody = req.body;
+      if (!Buffer.isBuffer(rawBody) || rawBody.length < 22) {
+        res.status(400).json({ error: '请上传有效的 .dhvoice.zip 音色包文件' });
+        return;
+      }
+
+      const entries = extractZipBuffer(rawBody);
+      const entryMap = new Map(entries.map((e) => [e.name, e.data]));
+      const manifestBuf = entryMap.get('voice-pack.json');
+      if (!manifestBuf) {
+        res.status(400).json({ error: '音色包缺少 voice-pack.json 清单文件' });
+        return;
+      }
+
+      const parsedManifest = voicePackManifestSchema.safeParse(
+        JSON.parse(manifestBuf.toString('utf8')),
+      );
+      if (!parsedManifest.success) {
+        res.status(400).json({
+          error: `音色包清单格式无效：${parsedManifest.error.issues[0]?.message || 'invalid manifest'}`,
+        });
+        return;
+      }
+
+      const manifest = parsedManifest.data;
+      const now = new Date().toISOString();
+      const importedScenes: Array<{
+        sceneKey: string;
+        label: string;
+        refAssetId: string;
+        refText: string;
+        auditionAssetId: string | null;
+        breezeCloudVoiceId: string | null;
+      }> = [];
+
+      let defaultRefAssetId = '';
+      let defaultRefText = '';
+      let defaultSceneLabel = manifest.sceneLabel || '导入音色';
+
+      for (const sc of manifest.scenes) {
+        const audioBuf = entryMap.get(sc.audioFile);
+        if (!audioBuf || audioBuf.length < 64) {
+          res.status(400).json({ error: `音色包缺少音频文件：${sc.audioFile}` });
+          return;
+        }
+        const ext = path.extname(sc.audioFile).toLowerCase() || '.wav';
+        const safeExt = /^\.(wav|mp3|m4a|flac|ogg|webm)$/.test(ext) ? ext : '.wav';
+        const assetId = `ast_${crypto.randomUUID().slice(0, 12)}`;
+        const storageKey = `projects/${projectId}/assets/${assetId}${safeExt}`;
+        const dstPath = resolveStoragePath(storageKey);
+        fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+        fs.writeFileSync(dstPath, audioBuf);
+
+        const probe = await probeMedia(dstPath).catch(() => ({
+          sha256: crypto.createHash('sha256').update(audioBuf).digest('hex'),
+          sizeBytes: audioBuf.length,
+          durationMs: 5000,
+        }));
+        const mimeType =
+          safeExt === '.mp3'
+            ? 'audio/mpeg'
+            : safeExt === '.m4a'
+              ? 'audio/mp4'
+              : 'audio/wav';
+        db.prepare(
+          `INSERT INTO assets (
+            id, project_id, kind, name, mime_type, storage_key, sha256,
+            size_bytes, duration_ms, status, created_at
+          ) VALUES (?, ?, 'audio', ?, ?, ?, ?, ?, ?, 'ready', ?)`,
+        ).run(
+          assetId,
+          projectId,
+          `${manifest.name}_${sc.label}${safeExt}`,
+          mimeType,
+          storageKey,
+          probe.sha256,
+          probe.sizeBytes,
+          probe.durationMs ?? 5000,
+          now,
+        );
+
+        const textFromFile = sc.textFile ? entryMap.get(sc.textFile)?.toString('utf8').trim() : '';
+        const refText = (sc.refText || textFromFile || manifest.refText || '参考音频').trim();
+
+        importedScenes.push({
+          sceneKey: sc.sceneKey,
+          label: sc.label,
+          refAssetId: assetId,
+          refText,
+          auditionAssetId: null,
+          breezeCloudVoiceId: null,
+        });
+
+        if (sc.isDefault || !defaultRefAssetId) {
+          defaultRefAssetId = assetId;
+          defaultRefText = refText;
+          defaultSceneLabel = sc.label;
+        }
+      }
+
+      let auditionAssetId: string | null = null;
+      if (manifest.auditionFile && entryMap.has(manifest.auditionFile)) {
+        const audBuf = entryMap.get(manifest.auditionFile)!;
+        const ext = path.extname(manifest.auditionFile).toLowerCase() || '.wav';
+        const safeExt = /^\.(wav|mp3|m4a|flac|ogg|webm)$/.test(ext) ? ext : '.wav';
+        auditionAssetId = `ast_${crypto.randomUUID().slice(0, 12)}`;
+        const storageKey = `projects/${projectId}/assets/${auditionAssetId}${safeExt}`;
+        const dstPath = resolveStoragePath(storageKey);
+        fs.mkdirSync(path.dirname(dstPath), { recursive: true });
+        fs.writeFileSync(dstPath, audBuf);
+        const probe = await probeMedia(dstPath).catch(() => ({
+          sha256: crypto.createHash('sha256').update(audBuf).digest('hex'),
+          sizeBytes: audBuf.length,
+          durationMs: 5000,
+        }));
+        db.prepare(
+          `INSERT INTO assets (
+            id, project_id, kind, name, mime_type, storage_key, sha256,
+            size_bytes, duration_ms, status, created_at
+          ) VALUES (?, ?, 'audio', ?, 'audio/wav', ?, ?, ?, ?, 'ready', ?)`,
+        ).run(
+          auditionAssetId,
+          projectId,
+          `${manifest.name}_试听${safeExt}`,
+          storageKey,
+          probe.sha256,
+          probe.sizeBytes,
+          probe.durationMs ?? 5000,
+          now,
+        );
+      }
+
+      const voiceId = `voc_${crypto.randomUUID().slice(0, 12)}`;
+      db.prepare(
+        `INSERT INTO saved_voices (
+          id, project_id, name, scene_label, ref_asset_id, ref_text,
+          audition_asset_id, avatar_profile_id, breeze_cloud_voice_id, scene_refs_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)`,
+      ).run(
+        voiceId,
+        projectId,
+        manifest.name,
+        defaultSceneLabel,
+        defaultRefAssetId,
+        defaultRefText,
+        auditionAssetId,
+        manifest.breezeCloudVoiceId ?? null,
+        JSON.stringify(importedScenes),
+        now,
+      );
+
+      res.status(201).json({
+        voice: {
+          id: voiceId,
+          projectId,
+          name: manifest.name,
+          sceneLabel: defaultSceneLabel,
+          refAssetId: defaultRefAssetId,
+          refText: defaultRefText,
+          auditionAssetId,
+          avatarProfileId: null,
+          breezeCloudVoiceId: manifest.breezeCloudVoiceId ?? null,
+          sceneRefs: importedScenes,
+          createdAt: now,
+        },
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: `导入音色包失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  },
+);

@@ -6,7 +6,9 @@ import {
   type KaikouCleanRefResponse,
   type SavedClonedVoice,
   deleteSavedVoice,
+  exportSavedVoice,
   formatApiError,
+  importSavedVoicePack,
   kaikouCleanRef,
   kaikouCleanupCloudAudition,
   kaikouRunAudition,
@@ -146,6 +148,14 @@ const IconPlus: React.FC = () => (
   </svg>
 );
 
+const IconDownloadVoice: React.FC = () => (
+  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+    <polyline points="7 10 12 15 17 10" />
+    <line x1="12" y1="15" x2="12" y2="3" />
+  </svg>
+);
+
 export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
   variant = 'clone',
   engine = 'breeze-api',
@@ -169,6 +179,8 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
   const [activeVoiceId, setActiveVoiceId] = useState<string>('');
   const [playingVoiceId, setPlayingVoiceId] = useState<string | null>(null);
   const [syncingVoiceId, setSyncingVoiceId] = useState<string | null>(null);
+  const [exportingVoiceId, setExportingVoiceId] = useState<string | null>(null);
+  const [importingVoicePack, setImportingVoicePack] = useState(false);
   const [bankError, setBankError] = useState<string | null>(null);
   const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
@@ -176,6 +188,8 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
   const [scenes, setScenes] = useState<SceneSlotState[]>(INITIAL_SCENES);
   const [activeSceneKey, setActiveSceneKey] = useState<SceneSlotState['key']>('chat');
   const [useWpe, setUseWpe] = useState(false);
+  const [skipDsp, setSkipDsp] = useState(false);
+  const [batchUploading, setBatchUploading] = useState(false);
   const [micPermission, setMicPermission] = useState<'idle' | 'granted' | 'denied'>('idle');
   const [micError, setMicError] = useState<string | null>(null);
   const [recordingKey, setRecordingKey] = useState<SceneSlotState['key'] | null>(null);
@@ -355,14 +369,30 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
 
   const cleanUploadedAudio = async (
     key: SceneSlotState['key'],
-    rawAssetId: string,
+    rawAsset: { id: string; previewUrl: string | null },
     sceneLabel: string,
+    bypassDsp = false,
   ) => {
+    if (bypassDsp) {
+      updateScene(key, {
+        assetId: rawAsset.id,
+        previewUrl: rawAsset.previewUrl,
+        report: null,
+        busy: false,
+        error: null,
+      });
+      await onAssetsChanged();
+      setModalNotice({
+        tone: 'ok',
+        text: `「${sceneLabel}」已直接载入精修参考音频（已跳过二次 DSP 处理）。`,
+      });
+      return;
+    }
     updateScene(key, { busy: true, error: null });
     try {
       const cleaned = await kaikouCleanRef({
         projectId,
-        assetId: rawAssetId,
+        assetId: rawAsset.id,
         sceneLabel,
         wpe: useWpe,
       });
@@ -378,7 +408,24 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
         text: `「${sceneLabel}」录音已自动精修完成（${cleaned.report.after.durationSec}s · 信噪比 ${cleaned.report.after.snrDb} dB）。`,
       });
     } catch (err) {
-      updateScene(key, { busy: false, error: formatApiError(err) });
+      const msg = formatApiError(err);
+      // Graceful fallback on clean machines without Python DSP: bind uploaded audio directly
+      if (msg.includes('未安装 Python') || msg.includes('KAIKOU_DSP_NOT_INSTALLED')) {
+        updateScene(key, {
+          assetId: rawAsset.id,
+          previewUrl: rawAsset.previewUrl,
+          report: null,
+          busy: false,
+          error: null,
+        });
+        await onAssetsChanged();
+        setModalNotice({
+          tone: 'info',
+          text: `本机未安装 Python DSP 精修依赖，「${sceneLabel}」已自动回退为直接使用原音频，不影响声音克隆。`,
+        });
+        return;
+      }
+      updateScene(key, { busy: false, error: msg });
     }
   };
 
@@ -429,7 +476,7 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
       updateScene(scene.key, { busy: true, error: null });
       try {
         const up = await uploadAssetFile(projectId, 'audio', file);
-        await cleanUploadedAudio(scene.key, up.id, scene.label);
+        await cleanUploadedAudio(scene.key, up, scene.label, skipDsp);
       } catch (err) {
         updateScene(scene.key, { busy: false, error: formatApiError(err) });
       }
@@ -454,9 +501,131 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
     updateScene(scene.key, { busy: true, error: null });
     try {
       const up = await uploadAssetFile(projectId, 'audio', file);
-      await cleanUploadedAudio(scene.key, up.id, scene.label);
+      const looksPreCleaned =
+        skipDsp || /^ref\.wav$/i.test(file.name) || file.name.startsWith('kaikou精修_');
+      await cleanUploadedAudio(scene.key, up, scene.label, looksPreCleaned);
     } catch (err) {
       updateScene(scene.key, { busy: false, error: formatApiError(err) });
+    }
+  };
+
+  const inferSceneKeyFromName = (
+    fileName: string,
+  ): SceneSlotState['key'] | null => {
+    const lower = fileName.toLowerCase();
+    if (lower.includes('chat') || lower.includes('s2') || lower.includes('日常') || lower.includes('聊天')) {
+      return 'chat';
+    }
+    if (lower.includes('explain') || lower.includes('s1') || lower.includes('讲解') || lower.includes('知识')) {
+      return 'explain';
+    }
+    if (lower.includes('en_num') || lower.includes('s3') || lower.includes('中英') || lower.includes('数字')) {
+      return 'en_num';
+    }
+    return null;
+  };
+
+  const handleBatchUploadScenes = async (
+    e: React.ChangeEvent<HTMLInputElement>,
+  ) => {
+    const allFiles = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (allFiles.length === 0) return;
+
+    setBatchUploading(true);
+    setModalNotice(null);
+    try {
+      const audioFiles: File[] = [];
+      const textByScene: Partial<Record<SceneSlotState['key'], string>> = {};
+
+      for (const f of allFiles) {
+        const lower = f.name.toLowerCase();
+        if (lower.endsWith('.json')) {
+          try {
+            const parsed = JSON.parse(await f.text()) as {
+              refs?: Array<{ key?: string; label?: string; text?: string }>;
+            };
+            for (const ref of parsed.refs || []) {
+              const sk =
+                inferSceneKeyFromName(ref.key || '') ||
+                inferSceneKeyFromName(ref.label || '');
+              if (sk && ref.text?.trim()) {
+                textByScene[sk] = ref.text.trim();
+              }
+            }
+          } catch {
+            // ignore non-summary json
+          }
+        } else if (lower.endsWith('.txt')) {
+          const sk = inferSceneKeyFromName(f.name);
+          const content = (await f.text()).trim();
+          if (sk && content) {
+            textByScene[sk] = content;
+          }
+        } else if (
+          f.type.startsWith('audio/') ||
+          /\.(wav|mp3|m4a|flac|ogg|webm)$/i.test(lower)
+        ) {
+          audioFiles.push(f);
+        }
+      }
+
+      // Apply any imported transcripts first
+      for (const [sk, txt] of Object.entries(textByScene)) {
+        if (txt) {
+          updateScene(sk as SceneSlotState['key'], { text: txt });
+        }
+      }
+
+      if (audioFiles.length === 0) {
+        setModalNotice({
+          tone: 'info',
+          text:
+            Object.keys(textByScene).length > 0
+              ? `已导入 ${Object.keys(textByScene).length} 份逐字稿，请继续选择音频文件。`
+              : '未在所选文件中检测到音频文件（WAV / MP3 / M4A）。',
+        });
+        return;
+      }
+
+      const assigned = new Map<SceneSlotState['key'], File>();
+      const unassigned: File[] = [];
+      for (const f of audioFiles.slice(0, 3)) {
+        const guessed = inferSceneKeyFromName(f.name);
+        if (guessed && !assigned.has(guessed)) {
+          assigned.set(guessed, f);
+        } else {
+          unassigned.push(f);
+        }
+      }
+      const slotOrder: SceneSlotState['key'][] = ['chat', 'explain', 'en_num'];
+      for (const f of unassigned) {
+        const freeSlot = slotOrder.find((k) => !assigned.has(k));
+        if (freeSlot) assigned.set(freeSlot, f);
+      }
+
+      let loadedCount = 0;
+      for (const [slotKey, file] of assigned.entries()) {
+        const slot = scenes.find((s) => s.key === slotKey);
+        if (!slot) continue;
+        updateScene(slotKey, { busy: true, error: null });
+        try {
+          const up = await uploadAssetFile(projectId, 'audio', file);
+          const bypass =
+            skipDsp || /^ref\.wav$/i.test(file.name) || file.name.startsWith('kaikou精修_');
+          await cleanUploadedAudio(slotKey, up, slot.label, bypass);
+          loadedCount += 1;
+        } catch (err) {
+          updateScene(slotKey, { busy: false, error: formatApiError(err) });
+        }
+      }
+
+      setModalNotice({
+        tone: 'ok',
+        text: `已批量导入 ${loadedCount} 段情景参考音频（共支持 3 段情景），可直接点击下方「下一步：开始克隆试听」。`,
+      });
+    } finally {
+      setBatchUploading(false);
     }
   };
 
@@ -548,6 +717,21 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
           (id): id is string =>
             Boolean(id) && id !== pickedCandidate.cloudVoiceId,
         );
+      const sceneRefsPayload = readyScenes.map((sc) => {
+        const matchedCand = candidates.find((c) => c.sceneKey === sc.key);
+        return {
+          sceneKey: sc.key,
+          label: sc.label,
+          refAssetId: sc.assetId,
+          refText: sc.text.trim(),
+          auditionAssetId: matchedCand?.auditionAssetId ?? null,
+          breezeCloudVoiceId:
+            matchedCand?.cloudVoiceId === pickedCandidate.cloudVoiceId
+              ? matchedCand?.cloudVoiceId ?? null
+              : null,
+        };
+      });
+
       const res = await saveClonedVoice({
         projectId,
         name: voiceName.trim(),
@@ -558,6 +742,7 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
         avatarProfileId: bindProfileId || null,
         breezeCloudVoiceId: pickedCandidate.cloudVoiceId ?? null,
         discardCloudVoiceIds: discardCloudVoiceIds.length > 0 ? discardCloudVoiceIds : undefined,
+        sceneRefs: sceneRefsPayload,
       });
       await refreshSavedVoices();
       await onAssetsChanged();
@@ -657,6 +842,43 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
     }
   };
 
+  const handleExportVoice = async (
+    v: SavedClonedVoice,
+    e: React.MouseEvent,
+    format: 'zip' | 'wav' = 'zip',
+  ) => {
+    e.stopPropagation();
+    if (exportingVoiceId) return;
+    setExportingVoiceId(v.id);
+    setBankError(null);
+    try {
+      await exportSavedVoice(v.id, v.name, format);
+    } catch (err) {
+      setBankError(`导出「${v.name}」失败：${formatApiError(err)}`);
+    } finally {
+      setExportingVoiceId(null);
+    }
+  };
+
+  const handleImportVoicePack = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setImportingVoicePack(true);
+    setBankError(null);
+    try {
+      const imported = await importSavedVoicePack(projectId, file);
+      await refreshSavedVoices();
+      await onAssetsChanged();
+      setActiveVoiceId(imported.id);
+      onSelectRef(imported.refAssetId, imported.refText, imported.breezeCloudVoiceId);
+    } catch (err) {
+      setBankError(`导入音色包失败：${formatApiError(err)}`);
+    } finally {
+      setImportingVoicePack(false);
+    }
+  };
+
   const handleRemoveSavedVoice = async (v: SavedClonedVoice, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
@@ -739,25 +961,40 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
             </span>
           </div>
 
-          {isDirection ? (
-            <button
-              type="button"
-              className="btn-glass btn-sm voice-bank-action"
-              onClick={openModal}
+          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+            <label
+              className="btn-glass btn-sm file-label"
+              title="导入 .dhvoice.zip 便携音色包（跨设备/换机一键恢复）"
+              style={{ margin: 0 }}
             >
-              <IconPlus />
-              录制新音色
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn-glow btn-sm voice-bank-action"
-              onClick={openModal}
-            >
-              <IconMic />
-              录制并克隆我的音色
-            </button>
-          )}
+              {importingVoicePack ? '导入中...' : '导入音色包'}
+              <input
+                type="file"
+                accept=".zip,application/zip"
+                disabled={importingVoicePack}
+                onChange={(e) => void handleImportVoicePack(e)}
+              />
+            </label>
+            {isDirection ? (
+              <button
+                type="button"
+                className="btn-glass btn-sm voice-bank-action"
+                onClick={openModal}
+              >
+                <IconPlus />
+                录制新音色
+              </button>
+            ) : (
+              <button
+                type="button"
+                className="btn-glow btn-sm voice-bank-action"
+                onClick={openModal}
+              >
+                <IconMic />
+                录制并克隆我的音色
+              </button>
+            )}
+          </div>
         </div>
 
         <p className="voice-bank-subtitle">
@@ -824,6 +1061,16 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
                           {isPlaying ? <IconPause /> : <IconPlay />}
                         </button>
                       ) : null}
+                      <button
+                        type="button"
+                        className="voice-card-icon-btn"
+                        aria-label={`导出音色包 ${v.name}`}
+                        title="导出便携音色包 (.dhvoice.zip，含全部情景参考音频与逐字稿)"
+                        disabled={exportingVoiceId === v.id}
+                        onClick={(e) => void handleExportVoice(v, e, 'zip')}
+                      >
+                        <IconDownloadVoice />
+                      </button>
                       {!isDirection ? (
                         <button
                           type="button"
@@ -860,6 +1107,32 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
                       <span className="voice-card-select-hint">点击选用</span>
                     )}
                   </div>
+                  {!isCloudEngine && v.sceneRefs && v.sceneRefs.length > 1 ? (
+                    <div
+                      className="voice-card-scene-pills"
+                      style={{ display: 'flex', gap: 4, flexWrap: 'wrap', marginTop: 6 }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {v.sceneRefs.map((sr) => {
+                        const srActive = selectedRefAssetId === sr.refAssetId;
+                        return (
+                          <button
+                            key={sr.sceneKey + sr.refAssetId}
+                            type="button"
+                            className={`btn-xs ${srActive ? 'btn-glow' : 'btn-ghost'}`}
+                            style={{ fontSize: 10.5, padding: '2px 7px' }}
+                            title={`切换为「${sr.label}」情景参考音频`}
+                            onClick={() => {
+                              setActiveVoiceId(v.id);
+                              onSelectRef(sr.refAssetId, sr.refText, sr.breezeCloudVoiceId ?? v.breezeCloudVoiceId);
+                            }}
+                          >
+                            {sr.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : null}
                 </div>
               );
             })}
@@ -977,13 +1250,32 @@ export const KaikouCloneWizard: React.FC<KaikouCloneWizardProps> = ({
                       </span>
                     </div>
                     <div className="kaikou-mic-bar-right">
+                      <label className="kaikou-wpe-toggle" title="如音频已按开口 Skill 精修至 -23 LUFS，勾选此项可跳过二次滤波">
+                        <input
+                          type="checkbox"
+                          checked={skipDsp}
+                          onChange={(e) => setSkipDsp(e.target.checked)}
+                        />
+                        <span>跳过二次精修</span>
+                      </label>
                       <label className="kaikou-wpe-toggle">
                         <input
                           type="checkbox"
                           checked={useWpe}
+                          disabled={skipDsp}
                           onChange={(e) => setUseWpe(e.target.checked)}
                         />
                         <span>去混响 (WPE)</span>
+                      </label>
+                      <label className="btn-glass btn-xs file-label" title="可一次多选 3 段情景音频（WAV/MP3）及可选逐字稿 .txt / summary.json">
+                        {batchUploading ? '批量导入中...' : '批量导入 3 段音频'}
+                        <input
+                          type="file"
+                          multiple
+                          accept="audio/*,.txt,.json"
+                          disabled={batchUploading || Boolean(recordingKey)}
+                          onChange={(e) => void handleBatchUploadScenes(e)}
+                        />
                       </label>
                       {micPermission !== 'granted' ? (
                         <button

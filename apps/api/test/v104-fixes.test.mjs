@@ -154,14 +154,14 @@ after(async () => {
 test('N-004 / N-201: health version and MCP snippets include the auth token', async () => {
   const health = await apiJson('/health');
   assert.equal(health.status, 200);
-  assert.equal(health.data.version, '1.0.4');
+  assert.equal(health.data.version, '1.0.5');
   assert.equal(typeof health.data.ffmpegAvailable, 'boolean');
   assert.equal(health.data.runtimeRoot, undefined);
   assert.equal(health.data.dataDir, undefined);
 
   const info = await apiJson('/api/mcp/info');
   assert.equal(info.status, 200);
-  assert.equal(info.data.serverVersion, '1.0.4');
+  assert.equal(info.data.serverVersion, '1.0.5');
   assert.match(info.data.codexConfigSnippet, /Authorization/);
   assert.match(info.data.codexStdioConfigSnippet, /WORKBENCH_AUTH_TOKEN/);
   assert.match(info.data.clientConfigSnippet.mcpServers['digital-human-workbench'].headers.Authorization, /^Bearer /);
@@ -728,7 +728,7 @@ test('V-107 / F-03: upload type must match the file, and a mismatched file is no
 test('source contracts for portable worker, progress, onboarding, scripts and ffmpeg pin', () => {
   const pack = fs.readFileSync(path.join(repoRoot, 'scripts/pack-portable.mjs'), 'utf8');
   assert.match(pack, /apps\/render-worker/);
-  assert.match(pack, /v1\.0\.4/);
+  assert.match(pack, /v1\.0\.5/);
   const progress = fs.readFileSync(
     path.join(repoRoot, 'apps/web/src/components/HackerProgressBar.tsx'),
     'utf8',

@@ -1,7 +1,11 @@
 import { type ChildProcess, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { config } from '../config.js';
+import {
+  config,
+  isCompleteBreezeModelDir,
+  refreshLocalBreezeConfig,
+} from '../config.js';
 
 export interface BreezeStatus {
   installed: boolean;
@@ -66,8 +70,12 @@ function resolveBreezePort(): string {
 }
 
 export async function getBreezeStatus(): Promise<BreezeStatus> {
+  if (!isInstalled() || !isCompleteBreezeModelDir(config.breezeModelDir)) {
+    refreshLocalBreezeConfig();
+  }
   const installed = isInstalled();
-  const modelDownloaded = hasBreezeModelWeights();
+  const modelDownloaded =
+    isCompleteBreezeModelDir(config.breezeModelDir) || hasBreezeModelWeights();
   const baseMeta = {
     modelDownloaded,
     breezeDir: config.breezeDir,

@@ -27,7 +27,12 @@ import {
   userFacingProviderMessage,
   validateTimelineWithAssets,
 } from '@dh/shared';
-import { config } from '../config.js';
+import {
+  config,
+  isCompleteBreezeModelDir,
+  refreshLocalBreezeConfig,
+  saveCustomBreezePaths,
+} from '../config.js';
 import { db } from '../db.js';
 import { FFMPEG_BIN, isMissingMediaToolError, probeMedia } from '../media.js';
 import { getSystemMetrics, subscribeSystemMetrics } from '../metrics.js';
@@ -537,7 +542,7 @@ workbenchRouter.get('/system/env-check', async (_req, res) => {
 
 const envRepairBodySchema = z.object({
   action: z
-    .enum(['all', 'runtime-dirs', 'secrets', 'ffmpeg', 'chromium'])
+    .enum(['all', 'runtime-dirs', 'secrets', 'ffmpeg', 'chromium', 'python-dsp'])
     .default('all'),
 });
 
@@ -605,6 +610,36 @@ workbenchRouter.get('/avatar-clips/progress/:requestId', (req, res) => {
 });
 
 workbenchRouter.get('/breeze/status', async (_req, res) => {
+  res.json(await getBreezeStatus());
+});
+
+workbenchRouter.post('/breeze/rescan', async (_req, res) => {
+  refreshLocalBreezeConfig();
+  res.json(await getBreezeStatus());
+});
+
+const breezeLocalPathsSchema = z.object({
+  breezeModelDir: z.string().trim().max(500).optional(),
+  breezeDir: z.string().trim().max(500).optional(),
+  breezePython: z.string().trim().max(500).optional(),
+});
+
+workbenchRouter.put('/breeze/local-paths', async (req, res) => {
+  const parsed = breezeLocalPathsSchema.safeParse(req.body ?? {});
+  if (!parsed.success) {
+    res.status(400).json({ error: '无效的本地路径参数' });
+    return;
+  }
+  const { breezeModelDir, breezeDir, breezePython } = parsed.data;
+  if (breezeModelDir && !isCompleteBreezeModelDir(breezeModelDir)) {
+    res.status(400).json({
+      code: 'INVALID_BREEZE_MODEL_DIR',
+      error:
+        '所选目录未检测到完整的 Breeze-TTS-2 模型权重（需要 config.json 及完整 .safetensors / .bin 分片）。',
+    });
+    return;
+  }
+  saveCustomBreezePaths({ breezeModelDir, breezeDir, breezePython });
   res.json(await getBreezeStatus());
 });
 

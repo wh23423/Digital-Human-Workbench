@@ -2412,19 +2412,27 @@ export const App: React.FC = () => {
                 title="点击查看 Breeze 本地 GPU 性能要求或管理本地部署"
               >
                 <span
-                  className={`dot ${breezeStatus?.modelLoaded ? 'online' : 'offline'}`}
+                  className={`dot ${
+                    breezeStatus?.modelLoaded
+                      ? 'online'
+                      : breezeStatus?.installed && breezeStatus?.modelDownloaded
+                        ? 'online'
+                        : 'offline'
+                  }`}
                 />
                 {breezeDeployState?.status === 'running'
                   ? `Breeze 部署中 ${breezeDeployState.progress}%`
                   : !breezeStatus?.installed
-                    ? 'Breeze 本地未部署'
+                    ? breezeStatus?.modelDownloaded
+                      ? 'Breeze 权重已就绪（待补环境）'
+                      : 'Breeze 本地未部署'
                     : breezeStatus.loading
                       ? 'Breeze 加载中...'
                       : breezeStatus.modelLoaded
                         ? `Breeze GPU 就绪 (${breezeStatus.vramUsedMb ?? 0}MB)`
                         : breezeStatus.running
                           ? 'Breeze 待命'
-                          : 'Breeze GPU 未启动'}
+                          : 'Breeze 本地已部署（待预热）'}
               </button>
 
               <button

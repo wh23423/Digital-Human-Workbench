@@ -323,6 +323,44 @@ fn is_port_open(addr: SocketAddr) -> bool {
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
 }
 
+fn fetch_local_health_body(addr: SocketAddr) -> Option<String> {
+    use std::io::Read;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(400)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
+    let req = b"GET /health HTTP/1.1\r\nHost: 127.0.0.1:3001\r\nConnection: close\r\n\r\n";
+    stream.write_all(req).ok()?;
+    let mut buf = String::new();
+    let _ = stream.read_to_string(&mut buf);
+    Some(buf)
+}
+
+fn terminate_stale_workbench_api_on_port(port: u16, log_path: &Path) -> bool {
+    let ps_cmd = format!(
+        "$conns = Get-NetTCPConnection -LocalPort {port} -State Listen -ErrorAction SilentlyContinue; \
+         foreach ($c in $conns) {{ \
+           $p = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue; \
+           if ($p -and $p.ProcessName -eq 'node' -and ($p.Path -like '*DigitalHumanWorkbench*' -or $p.Path -like '*runtime-node*')) {{ \
+             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue; \
+             Write-Output ('KILLED:' + $p.Id) \
+           }} \
+         }}"
+    );
+    if let Ok(output) = Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if stdout.contains("KILLED:") {
+            log_line(log_path, &format!("[launcher] terminated stale API process: {}", stdout.trim()));
+            thread::sleep(Duration::from_millis(450));
+            return true;
+        }
+    }
+    false
+}
+
 fn log_line(log_path: &Path, msg: &str) {
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(log_path) {
         let _ = writeln!(f, "{msg}");
@@ -687,7 +725,22 @@ fn main() {
 
     let api_addr: SocketAddr = "127.0.0.1:3001".parse().unwrap();
     let mut children: Vec<Child> = Vec::new();
-    let api_already_running = is_port_open(api_addr);
+    let mut api_already_running = is_port_open(api_addr);
+    if api_already_running {
+        // Guard against reusing an outdated or mismatched portable API process
+        let is_current = fetch_local_health_body(api_addr)
+            .map(|body| body.contains("\"version\":\"1.0.5\"") && body.contains("\"instanceId\""))
+            .unwrap_or(false);
+        if !is_current {
+            log_line(
+                &launcher_log,
+                "[launcher] detected stale API instance on 127.0.0.1:3001, attempting clean replacement",
+            );
+            if terminate_stale_workbench_api_on_port(3001, &launcher_log) {
+                api_already_running = is_port_open(api_addr);
+            }
+        }
+    }
     log_line(
         &launcher_log,
         &format!(

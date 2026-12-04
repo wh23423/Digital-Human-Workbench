@@ -508,7 +508,8 @@ export type EnvRepairAction =
   | 'runtime-dirs'
   | 'secrets'
   | 'ffmpeg'
-  | 'chromium';
+  | 'chromium'
+  | 'python-dsp';
 
 export interface EnvCheckItem {
   key: string;
@@ -629,6 +630,22 @@ export async function getNarrationProgress(requestId: string) {
 
 export async function getBreezeStatus() {
   return jsonFetch<BreezeStatus>('/api/breeze/status');
+}
+
+export async function rescanBreezeLocal() {
+  return jsonFetch<BreezeStatus>('/api/breeze/rescan', { method: 'POST' });
+}
+
+export async function setBreezeLocalPaths(payload: {
+  breezeModelDir?: string;
+  breezeDir?: string;
+  breezePython?: string;
+}) {
+  return jsonFetch<BreezeStatus>('/api/breeze/local-paths', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
 }
 
 export async function startBreezeServer() {
@@ -1336,6 +1353,17 @@ export async function kaikouCleanupCloudAudition(cloudVoiceIds: string[]) {
   );
 }
 
+export interface SavedVoiceSceneRef {
+  sceneKey: string;
+  label: string;
+  refAssetId: string;
+  refText: string;
+  refAudioUrl?: string | null;
+  auditionAssetId?: string | null;
+  auditionAudioUrl?: string | null;
+  breezeCloudVoiceId?: string | null;
+}
+
 export interface SavedClonedVoice {
   id: string;
   projectId: string;
@@ -1348,6 +1376,7 @@ export interface SavedClonedVoice {
   auditionAudioUrl: string | null;
   avatarProfileId: string | null;
   breezeCloudVoiceId?: string | null;
+  sceneRefs?: SavedVoiceSceneRef[];
   createdAt: string;
 }
 
@@ -1367,6 +1396,14 @@ export async function saveClonedVoice(payload: {
   avatarProfileId?: string | null;
   breezeCloudVoiceId?: string | null;
   discardCloudVoiceIds?: string[];
+  sceneRefs?: Array<{
+    sceneKey: string;
+    label: string;
+    refAssetId: string;
+    refText: string;
+    auditionAssetId?: string | null;
+    breezeCloudVoiceId?: string | null;
+  }>;
 }) {
   return jsonFetch<{
     voice: SavedClonedVoice;
@@ -1400,6 +1437,64 @@ export async function deleteSavedVoice(voiceId: string, deleteCloud = false) {
     `/api/kaikou/voices/${encodeURIComponent(voiceId)}${qs}`,
     { method: 'DELETE' },
   );
+}
+
+export async function exportSavedVoice(
+  voiceId: string,
+  voiceName: string,
+  format: 'zip' | 'wav' = 'zip',
+): Promise<void> {
+  const token = getLocalAuthToken();
+  const headers: Record<string, string> = {};
+  if (token) headers['x-workbench-token'] = token;
+  const resp = await fetch(
+    `/api/kaikou/voices/${encodeURIComponent(voiceId)}/export?format=${format}`,
+    { headers },
+  );
+  if (!resp.ok) {
+    let msg = `导出音色失败 (HTTP ${resp.status})`;
+    try {
+      const data = (await resp.json()) as { error?: string };
+      if (data.error) msg = data.error;
+    } catch {
+      // ignore
+    }
+    throw new Error(msg);
+  }
+  const blob = await resp.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const safeName = voiceName.replace(/[\\/:*?"<>|]+/g, '_').trim() || voiceId;
+  a.href = url;
+  a.download = format === 'wav' ? `${safeName}.wav` : `${safeName}.dhvoice.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+export async function importSavedVoicePack(projectId: string, file: File) {
+  const token = getLocalAuthToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/zip',
+  };
+  if (token) headers['x-workbench-token'] = token;
+  const resp = await fetch(
+    `/api/kaikou/voices/import?projectId=${encodeURIComponent(projectId)}`,
+    {
+      method: 'POST',
+      headers,
+      body: file,
+    },
+  );
+  const data = (await resp.json().catch(() => ({}))) as {
+    voice?: SavedClonedVoice;
+    error?: string;
+  };
+  if (!resp.ok || !data.voice) {
+    throw new Error(data.error || `导入音色包失败 (HTTP ${resp.status})`);
+  }
+  return data.voice;
 }
 
 // Breeze Cloud API client helpers (HeyGen parity + Voice Library / Design / Clone)
