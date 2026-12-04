@@ -66,42 +66,56 @@ jobs:
           $apiJs = Join-Path $appDir "apps\api\dist\index.js"
           $rtDir = Join-Path $appDir "runtime"
 
-          $psi = New-Object System.Diagnostics.ProcessStartInfo
-          $psi.FileName = $nodeExe
-          $psi.Arguments = "`"$apiJs`""
-          $psi.WorkingDirectory = $appDir
-          $psi.UseShellExecute = $false
-          $psi.RedirectStandardOutput = $true
-          $psi.RedirectStandardError = $true
-          $psi.EnvironmentVariables["PATH"] = "$appDir\runtime-ffmpeg;C:\Windows\system32;C:\Windows"
-          $psi.EnvironmentVariables["API_PORT"] = "3915"
-          $psi.EnvironmentVariables["RUNTIME_ROOT"] = $rtDir
-          $psi.EnvironmentVariables["DATA_DIR"] = "$rtDir\data"
-          $psi.EnvironmentVariables["STORAGE_DIR"] = "$rtDir\storage"
-          $psi.EnvironmentVariables["TEMP_DIR"] = "$rtDir\temp"
-          $psi.EnvironmentVariables["DISABLE_LOCAL_AUTH"] = "true"
+          $outLog = Join-Path $cleanDir "api-stdout.log"
+          $errLog = Join-Path $cleanDir "api-stderr.log"
 
-          $proc = [System.Diagnostics.Process]::Start($psi)
-          Start-Sleep -Seconds 3
+          $env:PATH = "$appDir\runtime-ffmpeg;C:\Windows\system32;C:\Windows"
+          $env:API_PORT = "3915"
+          $env:RUNTIME_ROOT = $rtDir
+          $env:DATA_DIR = "$rtDir\data"
+          $env:STORAGE_DIR = "$rtDir\storage"
+          $env:TEMP_DIR = "$rtDir\temp"
+          $env:DISABLE_LOCAL_AUTH = "true"
+
+          $proc = Start-Process -FilePath $nodeExe -ArgumentList "`"$apiJs`"" -WorkingDirectory $appDir -RedirectStandardOutput $outLog -RedirectStandardError $errLog -NoNewWindow -PassThru
           try {
-            $health = Invoke-RestMethod "http://127.0.0.1:3915/health"
+            $health = $null
+            for ($i = 0; $i -lt 30; $i++) {
+              if ($proc.HasExited) {
+                Write-Host "API exited early with code $($proc.ExitCode)"
+                if (Test-Path $outLog) { Write-Host (Get-Content $outLog -Raw) }
+                if (Test-Path $errLog) { Write-Host (Get-Content $errLog -Raw) }
+                throw "Portable API exited prematurely"
+              }
+              try {
+                $health = Invoke-RestMethod "http://127.0.0.1:3915/health" -TimeoutSec 2
+                break
+              } catch {
+                Start-Sleep -Seconds 1
+              }
+            }
+            if (-not $health) {
+              if (Test-Path $outLog) { Write-Host (Get-Content $outLog -Raw) }
+              if (Test-Path $errLog) { Write-Host (Get-Content $errLog -Raw) }
+              throw "Timed out waiting for portable API /health after 30s"
+            }
             Write-Host ("HEALTH: " + ($health | ConvertTo-Json -Compress))
             if (-not $health.ok) { throw "Health check not ok" }
             if (-not $health.ffmpegAvailable) { throw "Bundled FFmpeg not detected" }
             if (-not $health.instanceId) { throw "Missing instanceId" }
 
-            $envDoc = Invoke-RestMethod "http://127.0.0.1:3915/api/system/env-check"
+            $envDoc = Invoke-RestMethod "http://127.0.0.1:3915/api/system/env-check" -TimeoutSec 15
             Write-Host ("ENV_DOCTOR: v" + $envDoc.appVersion + " pass=" + $envDoc.passCount + " warn=" + $envDoc.warnCount + " fail=" + $envDoc.failCount)
             foreach ($it in $envDoc.items) {
               Write-Host ("  - " + $it.key + ": " + $it.status + " | " + $it.current)
             }
             if ($envDoc.failCount -gt 0) { throw "EnvDoctor reported failures on clean Windows VM!" }
 
-            $breeze = Invoke-RestMethod "http://127.0.0.1:3915/api/breeze/status"
+            $breeze = Invoke-RestMethod "http://127.0.0.1:3915/api/breeze/status" -TimeoutSec 10
             Write-Host ("BREEZE: " + ($breeze | ConvertTo-Json -Compress))
           } finally {
-            if ($proc -and -not $proc.HasExited) { $proc.Kill() }
-            Start-Sleep -Milliseconds 400
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+            Start-Sleep -Milliseconds 500
             Remove-Item $cleanDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
@@ -123,19 +137,19 @@ jobs:
           $shaFile = "$($zip.FullName).sha256"
           "$hash  $($zip.Name)" | Out-File -Encoding ascii -NoNewline $shaFile
 
-          $notes = @"
-          ## Digital Human Workbench $tag
-
-          ### 核心修复与新增功能
-          1. **Breeze TTS 2 本地模型自动发现与热重载**：支持跨盘符 `DigitalHumanRuntime`、独立模型目录与 HuggingFace 缓存自动识别；UI 支持「重新扫描本机模型」与「手动指定模型目录」；Rust 启动器增加旧进程版本指纹防复用校验。
-          2. **环境体检 Python 探测修复与一键补装**：修复原先误传 `-version` 导致 Python 必亮黄灯的 Bug；真实检测 `librosa / pyloudnorm / soundfile / scipy` 可导入性，并新增 `python-dsp` 一键修复。
-          3. **多情景（3 段）参考音频批量上传与情景切换**：支持一次多选 3 段情景音频与逐字稿/summary.json 自动映射，支持跳过二次 DSP 精修，并在无 Python 纯净环境下自动回退原音频不阻断克隆。
-          4. **克隆音色导出与导入闭环（`.dhvoice.zip`）**：支持导出含全部情景参考音频、逐字稿与元数据的便携音色包及单 WAV，支持跨设备一键导入恢复。
-
-          ### 纯净云端 Windows 实测
-          - 已在 GitHub Actions `windows-latest` 全新云端虚拟机上剥离系统 Node/FFmpeg/Python 环境验证通过（`fail = 0`）。
-          - SHA-256: ``$hash``
-          "@
+          $notes = @(
+            "## Digital Human Workbench $tag",
+            "",
+            "### 核心修复与新增功能",
+            "1. **Breeze TTS 2 本地模型自动发现与热重载**：支持跨盘符 DigitalHumanRuntime、独立模型目录与 HuggingFace 缓存自动识别；UI 支持「重新扫描本机模型」与「手动指定模型目录」；Rust 启动器增加旧进程版本指纹防复用校验。",
+            "2. **环境体检 Python 探测修复与一键补装**：修复原先误传 -version 导致 Python 必亮黄灯的 Bug；真实检测 librosa / pyloudnorm / soundfile / scipy 可导入性，并新增 python-dsp 一键修复。",
+            "3. **多情景（3 段）参考音频批量上传与情景切换**：支持一次多选 3 段情景音频与逐字稿/summary.json 自动映射，支持跳过二次 DSP 精修，并在无 Python 纯净环境下自动回退原音频不阻断克隆。",
+            "4. **克隆音色导出与导入闭环（.dhvoice.zip）**：支持导出含全部情景参考音频、逐字稿与元数据的便携音色包及单 WAV，支持跨设备一键导入恢复。",
+            "",
+            "### 纯净云端 Windows 实测",
+            "- 已在 GitHub Actions windows-latest 全新云端虚拟机上剥离系统 Node/FFmpeg/Python 环境验证通过（fail = 0）。",
+            "- SHA-256: $hash"
+          ) -join "`n"
 
           if (gh release view $tag 2>$null) {
             gh release upload $tag $zip.FullName $shaFile --clobber
